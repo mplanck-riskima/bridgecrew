@@ -1,0 +1,421 @@
+"""Task 7: feature operations run in an agent's scope inside agent threads."""
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+import core.mcp_client as mcp_client
+import core.usage_tracker as usage_tracker
+import discord_cogs.claude_prompt as cp
+import discord_cogs.features as fc
+from core.agents import holder_of_feature, save_agent
+from core.state import load_project_state, update_project_state
+from models.agent import Agent
+from models.session import StreamEvent
+
+AGENT_A = 6001
+AGENT_B = 6002
+
+
+class FakeStreamer:
+    def __init__(self, channel, on_cancel=None):
+        self._finalized = False
+        self.current_text = ""
+        self.all_messages = []
+
+    async def start(self, **kwargs):
+        pass
+
+    async def feed(self, text):
+        self.current_text += text
+
+    async def tick(self):
+        pass
+
+    async def finalize(self):
+        self._finalized = True
+
+    async def send_cancelled(self):
+        self._finalized = True
+
+    async def send_error(self, text):
+        self._finalized = True
+
+
+@pytest.fixture
+def env(fake_bot, monkeypatch):
+    bot, project, tmp_path = fake_bot
+    project_dir = tmp_path / project.name
+    bot.workspace_dir = tmp_path
+    bot.notify_worker_done = AsyncMock()
+
+    monkeypatch.setattr(cp, "DiscordStreamer", FakeStreamer)
+    monkeypatch.setattr(cp, "has_captain_role", lambda m: True)
+
+    def _no_usage():
+        raise RuntimeError("no usage in tests")
+    monkeypatch.setattr(usage_tracker, "get_usage_summary", _no_usage)
+
+    mcp = SimpleNamespace(
+        get_features=AsyncMock(return_value=[]),
+        get_session_feature=AsyncMock(return_value=None),
+        start_feature_session=AsyncMock(return_value=True),
+        resume_feature_session=AsyncMock(return_value=True),
+        complete_feature=AsyncMock(return_value=True),
+        post_cost=AsyncMock(),
+    )
+    for name, fn in vars(mcp).items():
+        monkeypatch.setattr(mcp_client, name, fn)
+
+    import core.bridgecrew_client as bc
+    monkeypatch.setattr(bc, "report_feature_started", MagicMock(return_value=None))
+    monkeypatch.setattr(bc, "report_feature_completed", MagicMock(return_value=None))
+
+    prompt_cog = cp.ClaudePromptCog(bot)
+    features_cog = fc.FeaturesCog(bot)
+    bot.cogs["ClaudePromptCog"] = prompt_cog
+    bot.cogs["FeaturesCog"] = features_cog
+    bot.claude_runner.events = lambda kw: [
+        StreamEvent(type="text", content="ok"),
+        StreamEvent(type="result", session_id=f"s-run-{kw['thread_id']}", cost_usd=0.1,
+                    input_tokens=100, output_tokens=5, model="claude-test"),
+    ]
+    return SimpleNamespace(bot=bot, project=project, project_dir=project_dir, tmp_path=tmp_path,
+                           prompt_cog=prompt_cog, features_cog=features_cog, mcp=mcp)
+
+
+def _make_agent(e, thread_id, name, session="s-old"):
+    cwd = e.tmp_path / f"wt-{name}"
+    cwd.mkdir()
+    agent = Agent(thread_id=thread_id, project=e.project.name, name=name,
+                  feature_name=f"feat-{name}", cwd=str(cwd), session_id=session)
+    save_agent(e.project_dir, agent)
+    e.bot.project_manager.register_agent(agent)
+
+    def _seed(s):
+        s["default_session_id"] = session
+        s["active_feature_name"] = f"feat-{name}"
+    update_project_state(e.project_dir, _seed, agent_id=thread_id)
+    return agent
+
+
+def _write_feature(project_dir: Path, name: str, status="active", sessions=None):
+    d = project_dir / ".claude" / "features"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{name.replace('-', '_')}.json").write_text(json.dumps({
+        "name": name, "status": status, "sessions": sessions or [],
+    }), encoding="utf-8")
+
+
+def _thread(thread_id):
+    ch = MagicMock(spec=discord.Thread)
+    ch.id = thread_id
+    ch.send = AsyncMock()
+    return ch
+
+
+def _interaction(thread_id):
+    inter = MagicMock()
+    inter.channel = _thread(thread_id)
+    inter.channel_id = thread_id
+    inter.response = AsyncMock()
+    inter.edit_original_response = AsyncMock()
+    return inter
+
+
+async def _drain(cog, timeout=3.0):
+    for _ in range(3):
+        workers = [w for w in cog._workers.values() if not w.done()]
+        if not workers:
+            await asyncio.sleep(0)
+            continue
+        _, pending = await asyncio.wait(workers, timeout=timeout)
+        for w in pending:
+            w.cancel()
+        assert not pending, "worker did not finish (blocked?)"
+        await asyncio.sleep(0)
+
+
+def _sent_text(mock) -> str:
+    parts = []
+    for call in mock.await_args_list:
+        parts.extend(str(a) for a in call.args)
+        parts.extend(str(v) for v in call.kwargs.values())
+    return "\n".join(parts)
+
+
+# ── /start-feature in an agent thread ────────────────────────────────────────
+
+async def test_start_feature_in_agent_thread_updates_agent_file_only(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    agent = _make_agent(env, AGENT_A, "a")
+    inter = _interaction(AGENT_A)
+
+    await env.features_cog.start_feature.callback(env.features_cog, inter, "feat-new")
+    await _drain(env.prompt_cog)
+
+    # Claude ran in the agent's cwd, in the agent's thread
+    call = env.bot.claude_runner.calls[-1]
+    assert Path(call["project_dir"]) == Path(agent.cwd)
+    assert call["thread_id"] == AGENT_A
+    assert f"project_dir='{env.project_dir}'" in call["workspace_context"]
+    # feature-mcp registration uses the MAIN project dir
+    env.mcp.start_feature_session.assert_awaited_with(env.project_dir, f"s-run-{AGENT_A}", "feat-new")
+
+    agent_state = load_project_state(env.project_dir, AGENT_A)
+    assert agent_state["active_feature_name"] == "feat-new"
+    assert agent_state["default_session_id"] == f"s-run-{AGENT_A}"
+    assert "pending_feature_op" not in agent_state
+    # Agent record kept in sync (feature binding + session id)
+    assert agent_state["agent"]["feature_name"] == "feat-new"
+    assert agent_state["agent"]["session_id"] == f"s-run-{AGENT_A}"
+    assert env.bot.project_manager.get_agent_by_thread(AGENT_A).feature_name == "feat-new"
+
+    project_state = load_project_state(env.project_dir)
+    assert project_state["default_session_id"] == "s-parent"
+    assert project_state["active_feature_name"] == "feat-p"
+
+
+async def test_project_thread_feature_init_unchanged(env):
+    await env.prompt_cog._feature_init_impl(
+        _thread(env.project.thread_id), env.project_dir, "feat-p", "start")
+
+    call = env.bot.claude_runner.calls[-1]
+    assert Path(call["project_dir"]) == env.project_dir
+    assert "Agent context" not in call["workspace_context"]
+    state = load_project_state(env.project_dir)
+    assert state["active_feature_name"] == "feat-p"
+    assert state["default_session_id"] == f"s-run-{env.project.thread_id}"
+    assert not (env.project_dir / ".claude-bot" / "agents").exists()
+
+
+# ── Refusal when another live session holds the feature ──────────────────────
+
+async def test_agent_feature_change_refused_when_held_by_other_session(env):
+    _make_agent(env, AGENT_A, "a")
+    _make_agent(env, AGENT_B, "b")
+    _write_feature(env.project_dir, "feat-b")
+    inter = _interaction(AGENT_A)
+
+    await env.features_cog.resume_feature.callback(env.features_cog, inter, "feat-b")
+    await _drain(env.prompt_cog)
+
+    msg = _sent_text(inter.response.send_message)
+    assert "agent b" in msg
+    assert env.bot.claude_runner.calls == []
+    env.mcp.resume_feature_session.assert_not_awaited()
+    agent_state = load_project_state(env.project_dir, AGENT_A)
+    assert agent_state["active_feature_name"] == "feat-a"
+    assert agent_state["agent"]["feature_name"] == "feat-a"
+
+
+async def test_start_feature_refused_when_project_thread_holds_it(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    _make_agent(env, AGENT_A, "a")
+    inter = _interaction(AGENT_A)
+
+    await env.features_cog.start_feature.callback(env.features_cog, inter, "feat-p")
+    await _drain(env.prompt_cog)
+
+    assert "the project thread" in _sent_text(inter.response.send_message)
+    assert env.bot.claude_runner.calls == []
+
+
+async def test_queued_feature_init_refused_at_run_time(env):
+    """The impl re-checks: the holder may have appeared while the op was queued."""
+    agent = _make_agent(env, AGENT_A, "a")
+    _make_agent(env, AGENT_B, "b")
+    channel = _thread(AGENT_A)
+
+    await env.prompt_cog._feature_init_impl(channel, env.project_dir, "feat-b", "resume", agent=agent)
+
+    assert env.bot.claude_runner.calls == []
+    assert "agent b" in _sent_text(channel.send)
+    assert load_project_state(env.project_dir, AGENT_A)["active_feature_name"] == "feat-a"
+
+
+async def test_agent_resuming_its_own_feature_is_allowed(env):
+    agent = _make_agent(env, AGENT_A, "a")
+    await env.prompt_cog._feature_init_impl(
+        _thread(AGENT_A), env.project_dir, "feat-a", "resume", agent=agent)
+    assert len(env.bot.claude_runner.calls) == 1
+
+
+async def test_feature_gate_in_agent_thread_refuses_held_feature(env, monkeypatch):
+    agent = _make_agent(env, AGENT_A, "a")
+    _make_agent(env, AGENT_B, "b")
+    # Agent A has lost its feature binding, so the gate fires
+    update_project_state(env.project_dir, lambda s: (s.pop("active_feature_name"), s.pop("default_session_id")),
+                         agent_id=AGENT_A)
+
+    class _Gate:
+        def __init__(self, features, project_dir, bot, agent_id=None):
+            self.select = SimpleNamespace(event=asyncio.Event(),
+                                          selected_feature=cp._PendingFeature(name="feat-b"))
+            self.select.event.set()
+            update_project_state(project_dir, lambda s: s.update({
+                "active_feature_name": "feat-b",
+                "pending_feature_op": {"action": "resume", "name": "feat-b"}}), agent_id=agent_id)
+    monkeypatch.setattr(cp, "FeatureGateView", _Gate)
+
+    channel = _thread(AGENT_A)
+    msg = MagicMock()
+    msg.channel = channel
+    msg.guild = None
+    msg.id = 1
+    item = cp.QueuedPrompt(message=msg, prompt="hi", project=env.project, agent=agent)
+    await env.prompt_cog._process_prompt(item)
+
+    assert env.bot.claude_runner.calls == []
+    assert "agent b" in _sent_text(channel.send)
+    agent_state = load_project_state(env.project_dir, AGENT_A)
+    assert "active_feature_name" not in agent_state
+    assert "pending_feature_op" not in agent_state
+
+
+# ── Completing in an agent thread closes the agent ───────────────────────────
+
+async def test_complete_feature_in_agent_thread_triggers_close_agent(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    agent = _make_agent(env, AGENT_A, "a")
+    env.mcp.get_session_feature.side_effect = lambda pdir, sid: {"name": "feat-a"} if sid == "s-old" else None
+    agent_cog = SimpleNamespace(close_agent=AsyncMock())
+    env.bot.cogs["AgentCog"] = agent_cog
+    inter = _interaction(AGENT_A)
+
+    await env.features_cog.complete_feature.callback(env.features_cog, inter, None)
+    await _drain(env.prompt_cog)
+
+    env.mcp.get_session_feature.assert_awaited_with(env.project_dir, "s-old")
+    call = env.bot.claude_runner.calls[-1]
+    assert Path(call["project_dir"]) == Path(agent.cwd)
+    assert call["session_id"] == "s-old"
+    env.mcp.complete_feature.assert_awaited_with(env.project_dir, f"s-run-{AGENT_A}")
+    agent_cog.close_agent.assert_awaited_once()
+    assert agent_cog.close_agent.await_args.args[0].thread_id == AGENT_A
+
+    assert "active_feature_name" not in load_project_state(env.project_dir, AGENT_A)
+    project_state = load_project_state(env.project_dir)
+    assert project_state["active_feature_name"] == "feat-p"
+    assert project_state["default_session_id"] == "s-parent"
+
+
+async def test_complete_feature_without_agent_cog_is_harmless(env):
+    agent = _make_agent(env, AGENT_A, "a")
+    channel = _thread(AGENT_A)
+    await env.prompt_cog._feature_complete_impl(channel, env.project_dir, "feat-a", "s-old", agent=agent)
+    await asyncio.sleep(0)
+    env.mcp.complete_feature.assert_awaited()
+
+
+async def test_complete_feature_in_project_thread_does_not_close_agents(env):
+    _make_agent(env, AGENT_A, "a")
+    agent_cog = SimpleNamespace(close_agent=AsyncMock())
+    env.bot.cogs["AgentCog"] = agent_cog
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+
+    await env.prompt_cog._feature_complete_impl(
+        _thread(env.project.thread_id), env.project_dir, "feat-p", "s-parent")
+    await asyncio.sleep(0)
+
+    agent_cog.close_agent.assert_not_awaited()
+    assert "active_feature_name" not in load_project_state(env.project_dir)
+
+
+# ── Reset context in agent scope ─────────────────────────────────────────────
+
+async def test_reset_context_in_agent_thread_clears_agent_session_only(env):
+    update_project_state(env.project_dir, lambda s: s.__setitem__("default_session_id", "s-parent"))
+    agent = _make_agent(env, AGENT_A, "a")
+    channel = _thread(AGENT_A)
+
+    await env.prompt_cog._reset_context_impl(channel, env.project_dir, "", "s-old", agent=agent)
+
+    agent_state = load_project_state(env.project_dir, AGENT_A)
+    assert agent_state["default_session_id"] is None
+    assert agent_state["agent"]["session_id"] == ""
+    assert load_project_state(env.project_dir)["default_session_id"] == "s-parent"
+
+
+async def test_enqueue_resolves_agent_from_thread(env):
+    """Callers that don't pass an agent (e.g. /reset-context) still get agent scope."""
+    update_project_state(env.project_dir, lambda s: s.__setitem__("default_session_id", "s-parent"))
+    _make_agent(env, AGENT_A, "a")
+
+    await env.prompt_cog.enqueue_reset_context(_thread(AGENT_A), env.project_dir, "", "s-old")
+    await _drain(env.prompt_cog)
+
+    assert load_project_state(env.project_dir, AGENT_A)["default_session_id"] is None
+    assert load_project_state(env.project_dir)["default_session_id"] == "s-parent"
+
+
+# ── Holder detection and /list-features ──────────────────────────────────────
+
+async def test_holder_of_feature(env):
+    _make_agent(env, AGENT_A, "a", session="s-a")
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    env.mcp.get_features.return_value = [
+        {"name": "feat-x", "sessions": [{"session_id": "s-a", "status": "active"}]},
+        {"name": "feat-y", "sessions": [{"session_id": "s-parent", "status": "active"}]},
+        {"name": "feat-z", "sessions": [{"session_id": "s-cli", "status": "active"}]},
+        {"name": "feat-done", "sessions": [{"session_id": "s-a", "status": "completed"}]},
+    ]
+
+    assert await holder_of_feature(env.project_dir, "feat-a") == "agent a"
+    assert await holder_of_feature(env.project_dir, "feat-p") == "the project thread"
+    assert await holder_of_feature(env.project_dir, "feat-x") == "agent a"
+    assert await holder_of_feature(env.project_dir, "feat-y") == "the project thread"
+    assert await holder_of_feature(env.project_dir, "feat-z") is None
+    assert await holder_of_feature(env.project_dir, "feat-done") is None
+    assert await holder_of_feature(env.project_dir, "feat-a", exclude_agent_id=AGENT_A) is None
+
+
+async def test_closed_agent_does_not_hold_feature(env):
+    agent = _make_agent(env, AGENT_A, "a")
+    agent.status = "closed"
+    save_agent(env.project_dir, agent)
+    assert await holder_of_feature(env.project_dir, "feat-a") is None
+
+
+async def test_list_features_shows_holder(env):
+    _make_agent(env, AGENT_A, "a")
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    for name in ("feat-a", "feat-p", "feat-free"):
+        _write_feature(env.project_dir, name)
+    inter = _interaction(env.project.thread_id)
+
+    await env.features_cog.list_features.callback(env.features_cog, inter)
+
+    text = _sent_text(inter.response.send_message)
+    lines = {ln.split("`")[1]: ln for ln in text.splitlines() if ln.startswith("- `")}
+    assert "agent a" in lines["feat-a"]
+    assert "the project thread" in lines["feat-p"]
+    assert "held by" not in lines["feat-free"]
+
+
+async def test_list_features_without_agents_is_unchanged(env):
+    update_project_state(env.project_dir, lambda s: s.__setitem__("active_feature_name", "feat-p"))
+    _write_feature(env.project_dir, "feat-p")
+    inter = _interaction(env.project.thread_id)
+
+    await env.features_cog.list_features.callback(env.features_cog, inter)
+
+    assert "held by" not in _sent_text(inter.response.send_message)
+
+
+async def test_resolve_project_returns_agent(env):
+    agent = _make_agent(env, AGENT_A, "a")
+    project, project_dir, got = env.features_cog._resolve_project(_interaction(AGENT_A))
+    assert project is env.project and project_dir == env.project_dir and got is agent
+    project, project_dir, got = env.features_cog._resolve_project(_interaction(env.project.thread_id))
+    assert project is env.project and got is None

@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 from pathlib import Path
 
+from core.agents import agent_feature_refusal, feature_holders, load_agents
 from core.bridgecrew_client import report_feature_completed, report_feature_started
 from core.state import load_project_state, update_project_state
 from discord_cogs import captains_only
@@ -173,7 +174,7 @@ def _scan_and_autofix_project(project_dir: Path) -> dict:
 class SubdirSelect(discord.ui.Select):
     """Dropdown for picking a subdirectory (or project root)."""
 
-    def __init__(self, subdirs: list[str], feature_name: str, project_dir: Path, bot):
+    def __init__(self, subdirs: list[str], feature_name: str, project_dir: Path, bot, agent=None):
         options = [discord.SelectOption(label="Project root", value="__root__", description="Use the project root directory")]
         for d in subdirs[:24]:  # Discord max 25 options total
             options.append(discord.SelectOption(label=d, value=d))
@@ -181,6 +182,7 @@ class SubdirSelect(discord.ui.Select):
         self.feature_name = feature_name
         self.project_dir = project_dir
         self.bot = bot
+        self.agent = agent
 
     async def callback(self, interaction: discord.Interaction):
         subdir = self.values[0] if self.values[0] != "__root__" else None
@@ -199,6 +201,7 @@ class SubdirSelect(discord.ui.Select):
                 self.feature_name,
                 "start",
                 subdir=subdir,
+                agent=self.agent,
             )
             if queued:
                 try:
@@ -210,9 +213,9 @@ class SubdirSelect(discord.ui.Select):
 
 
 class SubdirView(discord.ui.View):
-    def __init__(self, subdirs: list[str], feature_name: str, project_dir: Path, bot):
+    def __init__(self, subdirs: list[str], feature_name: str, project_dir: Path, bot, agent=None):
         super().__init__(timeout=60)
-        self.add_item(SubdirSelect(subdirs, feature_name, project_dir, bot))
+        self.add_item(SubdirSelect(subdirs, feature_name, project_dir, bot, agent=agent))
 
 
 class FeatureSelect(discord.ui.Select):
@@ -854,15 +857,23 @@ class FeaturesCog(commands.Cog):
         )
 
     def _resolve_project(self, interaction: discord.Interaction):
-        """Resolve the project from the thread context."""
+        """Resolve (project, project_dir, agent) from the thread context.
+
+        In an agent thread, project/project_dir are the PARENT project's (the feature-mcp
+        key and state root) and agent is the active Agent; otherwise agent is None.
+        """
         channel = interaction.channel
         if not isinstance(channel, discord.Thread):
-            return None, None
-        project = self.bot.project_manager.get_project_by_thread(channel.id)
+            return None, None, None
+        pm = self.bot.project_manager
+        project = pm.get_project_by_thread(channel.id)
         if not project:
-            return None, None
-        project_dir = self.bot.project_manager.get_project_dir(project)
-        return project, project_dir
+            return None, None, None
+        project_dir = pm.get_project_dir(project)
+        agent = pm.get_agent_by_thread(channel.id)
+        if agent is not None and agent.status != "active":
+            agent = None
+        return project, project_dir, agent
 
     @staticmethod
     def _list_subdirs(project_dir: Path) -> list[str]:
@@ -886,14 +897,19 @@ class FeaturesCog(commands.Cog):
     @app_commands.command(name="start-feature", description="Start a new feature with a fresh Claude session")
     @app_commands.describe(name="Feature name (descriptive, e.g. 'add-auth-system')")
     async def start_feature(self, interaction: discord.Interaction, name: str) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
 
+        refusal = await agent_feature_refusal(project_dir, name, agent)
+        if refusal:
+            await interaction.response.send_message(refusal, ephemeral=True)
+            return
+
         subdirs = self._list_subdirs(project_dir)
         if subdirs:
-            view = SubdirView(subdirs, name, project_dir, self.bot)
+            view = SubdirView(subdirs, name, project_dir, self.bot, agent=agent)
             await interaction.response.send_message(
                 f"Starting feature **`{name}`** — which directory should it be scoped to?",
                 view=view,
@@ -912,6 +928,7 @@ class FeaturesCog(commands.Cog):
                     project_dir,
                     name,
                     "start",
+                    agent=agent,
                 )
                 if queued:
                     try:
@@ -925,7 +942,7 @@ class FeaturesCog(commands.Cog):
     @app_commands.describe(name="Feature name (type to search)")
     @captains_only()
     async def resume_feature(self, interaction: discord.Interaction, name: str) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
@@ -938,13 +955,18 @@ class FeaturesCog(commands.Cog):
             )
             return
 
+        refusal = await agent_feature_refusal(project_dir, name, agent)
+        if refusal:
+            await interaction.response.send_message(refusal, ephemeral=True)
+            return
+
         await interaction.response.send_message(
             f"Resuming feature **`{name}`**...", ephemeral=True
         )
         prompt_cog = self.bot.cogs.get("ClaudePromptCog")
         if prompt_cog:
             queued = await prompt_cog.enqueue_feature_init(
-                interaction.channel, project_dir, name, "resume"
+                interaction.channel, project_dir, name, "resume", agent=agent
             )
             if queued:
                 try:
@@ -958,7 +980,7 @@ class FeaturesCog(commands.Cog):
     async def resume_feature_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             return []
         _feat_dicts = _list_feature_dicts(project_dir)
@@ -988,12 +1010,12 @@ class FeaturesCog(commands.Cog):
     @app_commands.command(name="complete-feature", description="Mark a feature as completed")
     @app_commands.describe(name="Feature name to complete (defaults to current active feature)")
     async def complete_feature(self, interaction: discord.Interaction, name: str | None = None) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
 
-        state = load_project_state(project_dir)
+        state = load_project_state(project_dir, agent.thread_id if agent is not None else None)
         session_id = state.get("default_session_id")
         if not session_id:
             await interaction.response.send_message(
@@ -1023,7 +1045,7 @@ class FeaturesCog(commands.Cog):
         prompt_cog = self.bot.cogs.get("ClaudePromptCog")
         if prompt_cog:
             queued = await prompt_cog.enqueue_feature_complete(
-                interaction.channel, project_dir, feature_name, session_id,
+                interaction.channel, project_dir, feature_name, session_id, agent=agent,
             )
             if queued:
                 try:
@@ -1036,7 +1058,7 @@ class FeaturesCog(commands.Cog):
     @captains_only()
     @app_commands.command(name="resume-session", description="Resume a CLI session from this machine in Discord")
     async def resume_session(self, interaction: discord.Interaction) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
@@ -1070,7 +1092,7 @@ class FeaturesCog(commands.Cog):
     @captains_only()
     @app_commands.command(name="discard-feature", description="Remove a feature from tracking and archive its docs")
     async def discard_feature(self, interaction: discord.Interaction) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
@@ -1090,7 +1112,7 @@ class FeaturesCog(commands.Cog):
         description="Clear stale session locks on a feature so it can be resumed without a conflict",
     )
     async def abandon_feature_sessions(self, interaction: discord.Interaction) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message(
                 "Use this command inside a project thread.", ephemeral=True
@@ -1124,7 +1146,7 @@ class FeaturesCog(commands.Cog):
         description="Complete a suspended feature — Claude reviews the work and writes the summary",
     )
     async def complete_suspended(self, interaction: discord.Interaction) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
@@ -1147,7 +1169,7 @@ class FeaturesCog(commands.Cog):
         description="Complete every suspended feature in sequence — Claude reviews each and writes the summary",
     )
     async def complete_all_suspended(self, interaction: discord.Interaction) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
@@ -1174,7 +1196,7 @@ class FeaturesCog(commands.Cog):
         description="Diagnose and fix wonky feature state (stale sessions, multiple active features, etc.)",
     )
     async def repair_project(self, interaction: discord.Interaction) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
@@ -1210,7 +1232,7 @@ class FeaturesCog(commands.Cog):
     @app_commands.command(name="list-features", description="List all features for this project")
     @captains_only()
     async def list_features(self, interaction: discord.Interaction) -> None:
-        project, project_dir = self._resolve_project(interaction)
+        project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             await interaction.response.send_message("Use this command inside a project thread.", ephemeral=True)
             return
@@ -1222,11 +1244,15 @@ class FeaturesCog(commands.Cog):
             await interaction.response.send_message("No features yet. Use `/start-feature` to create one.")
             return
 
+        # Holder annotations only matter once the project has agents (project-only output unchanged)
+        has_agents = any(a.status == "active" for a in load_agents(project_dir))
+        holders = await feature_holders(project_dir) if has_agents else {}
         lines = [f"**Features for `{project.name}`:**"]
         for f in features:
             marker = " <- active" if f.status == "active" else ""
             scope = f" (`{f.subdir}/`)" if f.subdir else ""
-            lines.append(f"- `{f.name}` [{f.status}]{scope}{marker}")
+            held = f" - held by {holders[f.name]}" if f.name in holders else ""
+            lines.append(f"- `{f.name}` [{f.status}]{scope}{marker}{held}")
 
         await interaction.response.send_message("\n".join(lines))
 

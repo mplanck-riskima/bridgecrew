@@ -7,7 +7,9 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
+from core.agents import agent_feature_refusal, sync_agent_record
 from core.discord_streamer import DiscordStreamer
+from core.state import update_project_state
 from core.usage_tracker import fmt_time_until
 from discord import app_commands
 from discord_cogs import has_captain_role, captains_only, REQUIRED_ROLE
@@ -233,6 +235,7 @@ class QueuedFeatureOp:
     session_id: str | None = None
     cancelled: bool = False
     queue_message: object = None  # the queued notification message
+    agent: Agent | None = None  # set when the op runs in an agent thread (agent scope)
 
 
 class CancelQueuedView(discord.ui.View):
@@ -354,6 +357,8 @@ class ClaudePromptCog(commands.Cog):
         self._system_run_labels: dict[int, str] = {}
         # thread_id -> QueuedPrompt currently being processed by the worker
         self._current_items: dict[int, QueuedPrompt] = {}
+        # agent-close tasks started after an agent's feature completed (kept referenced)
+        self._agent_close_tasks: set[asyncio.Task] = set()
 
     def has_active_work(self, thread_id: int) -> bool:
         """Check if a thread has an active worker or queued items."""
@@ -379,6 +384,38 @@ class ClaudePromptCog(commands.Cog):
         if agent is not None and agent.status == "active":
             return project, project_dir, Path(agent.cwd), agent.thread_id
         return project, project_dir, project_dir, None
+
+    def _agent_for(self, thread_id: int) -> Agent | None:
+        """The active agent whose thread this is (via _scope_for), else None."""
+        agent_id = self._scope_for(thread_id)[3]
+        return self.bot.project_manager.get_agent_by_thread(agent_id) if agent_id is not None else None
+
+    def _sync_agent(self, agent_id: int | None, **fields) -> None:
+        """Mirror feature_name/session_id onto the in-memory Agent (the file record is
+        synced by sync_agent_record inside the same update_project_state callback)."""
+        if agent_id is None:
+            return
+        agent = self.bot.project_manager.get_agent_by_thread(agent_id)
+        if agent is not None:
+            for k, v in fields.items():
+                setattr(agent, k, v)
+
+    def _bind_agent_feature(self, project_dir: Path, agent_id: int, feature_name: str) -> None:
+        """Record a change of the agent's feature binding in its record (file + memory)."""
+        update_project_state(project_dir, lambda s: sync_agent_record(s, feature_name=feature_name),
+                             agent_id=agent_id)
+        self._sync_agent(agent_id, feature_name=feature_name)
+
+    @staticmethod
+    def _agent_context(agent: Agent, project_name: str, project_dir: Path, feature_name: str | None) -> str:
+        """The "Agent context" system-context section for runs in an agent thread."""
+        return (
+            f"\n\n## Agent context\n"
+            f"You are agent `{agent.name}` of project `{project_name}`, working in `{agent.cwd}`"
+            + (f" (git worktree, branch `{agent.branch}`)" if agent.worktree else "")
+            + f". Your feature is `{feature_name or agent.feature_name}`. For EVERY `feature_*` MCP call, pass "
+            f"project_dir='{project_dir}' (the main project directory), never your working directory."
+        )
 
     def _strip_mention(self, content: str) -> str:
         """Remove bot mention from message content."""
@@ -754,9 +791,13 @@ class ClaudePromptCog(commands.Cog):
                         def _apply_result(s: dict, _ev=event) -> None:
                             if _ev.session_id:
                                 s["default_session_id"] = _ev.session_id
+                                if agent_id is not None:
+                                    sync_agent_record(s, session_id=_ev.session_id)
                             if _ev.model:
                                 s["model"] = _ev.model
                         _ups_result(project_dir, _apply_result, agent_id=agent_id)
+                        if event.session_id:
+                            self._sync_agent(agent_id, session_id=event.session_id)
 
                     # If Claude rotated the session ID (--resume creates a new file),
                     # re-register with MCP so get_session_feature finds it next time
@@ -1095,9 +1136,23 @@ class ClaudePromptCog(commands.Cog):
         action: str,
         subdir: str | None = None,
         session_id: str | None = None,
+        agent: Agent | None = None,
     ) -> None:
-        """Core logic for starting/resuming a feature session (no queue management)."""
+        """Core logic for starting/resuming a feature session (no queue management).
+
+        agent: run in that agent's scope (its state file, its cwd). feature-mcp calls
+        always use the main project_dir. Refuses if another session holds the feature.
+        """
         thread_id = channel.id
+        agent_id = agent.thread_id if agent is not None else None
+        run_dir = Path(agent.cwd) if agent is not None else project_dir
+        refusal = await agent_feature_refusal(project_dir, feature_name, agent)
+        if refusal:
+            await channel.send(refusal)
+            return
+        workspace_context = self._build_project_context(include_paths=True)
+        if agent is not None:
+            workspace_context += self._agent_context(agent, agent.project, project_dir, feature_name)
         prompt = (
             f"Reply: 'Ready to work on **`{feature_name}`**.' Nothing else."
             if action == "start"
@@ -1115,13 +1170,14 @@ class ClaudePromptCog(commands.Cog):
                 runner=self.bot.claude_runner,
                 prompt=prompt,
                 project_dir=project_dir,
-                run_dir=project_dir,
+                run_dir=run_dir,
                 thread_id=thread_id,
                 session_id=session_id,
                 resume=session_id is not None,
                 feature=None,
-                workspace_context=self._build_project_context(include_paths=True),
+                workspace_context=workspace_context,
                 display_feature_name=feature_name,
+                agent_id=agent_id,
             )
         finally:
             self._system_run_labels.pop(thread_id, None)
@@ -1141,7 +1197,10 @@ class ClaudePromptCog(commands.Cog):
             def _apply_init(s: dict) -> None:
                 s["active_feature_name"] = feature_name
                 s.pop("pending_feature_op", None)
-            _ups_init(project_dir, _apply_init)
+                if agent_id is not None:
+                    sync_agent_record(s, feature_name=feature_name)
+            _ups_init(project_dir, _apply_init, agent_id=agent_id)
+            self._sync_agent(agent_id, feature_name=feature_name)
             # Register new features in the dashboard (start only — resume reuses existing record)
             if action == "start":
                 _project = self.bot.project_manager.get_project_by_thread(channel.id)
@@ -1168,9 +1227,16 @@ class ClaudePromptCog(commands.Cog):
         project_dir: Path,
         feature_name: str,
         session_id: str,
+        agent: Agent | None = None,
     ) -> None:
-        """Core logic for completing a feature session (no queue management)."""
+        """Core logic for completing a feature session (no queue management).
+
+        agent: run in that agent's scope. Completing the agent's own feature closes the
+        agent afterwards (via AgentCog.close_agent, when that cog is loaded).
+        """
         thread_id = channel.id
+        agent_id = agent.thread_id if agent is not None else None
+        run_dir = Path(agent.cwd) if agent is not None else project_dir
         feature_doc_path = f"features/{feature_name}.md"
         prompt = (
             f"The user has completed feature **`{feature_name}`**. Please do the following:\n\n"
@@ -1192,12 +1258,13 @@ class ClaudePromptCog(commands.Cog):
                 runner=self.bot.claude_runner,
                 prompt=prompt,
                 project_dir=project_dir,
-                run_dir=project_dir,
+                run_dir=run_dir,
                 thread_id=thread_id,
                 session_id=session_id,
                 resume=True,
                 feature=None,
                 display_feature_name=feature_name,
+                agent_id=agent_id,
             )
             # Fallback: ensure the feature is marked completed in the MCP store even
             # if Claude failed to call feature_complete via the MCP tool.
@@ -1210,7 +1277,7 @@ class ClaudePromptCog(commands.Cog):
             def _apply_complete(s: dict) -> None:
                 s.pop("active_feature_name", None)
                 s.pop("pending_feature_op", None)
-            _ups_c(project_dir, _apply_complete)
+            _ups_c(project_dir, _apply_complete, agent_id=agent_id)
             # Report completion + markdown to dashboard
             _project = self.bot.project_manager.get_project_by_thread(channel.id)
             if _project:
@@ -1240,19 +1307,42 @@ class ClaudePromptCog(commands.Cog):
                 )
         finally:
             self._system_run_labels.pop(thread_id, None)
+        if agent is not None and feature_name == agent.feature_name:
+            self._schedule_agent_close(agent)
+
+    def _schedule_agent_close(self, agent: Agent) -> None:
+        """Close an agent whose feature was completed (seam: AgentCog.close_agent).
+
+        Run as a separate task: close_agent cancels the agent's worker, which may be
+        the task completing the feature right now.
+        """
+        agent_cog = self.bot.cogs.get("AgentCog")
+        if agent_cog is None:
+            return
+        task = asyncio.create_task(agent_cog.close_agent(agent))
+        self._agent_close_tasks.add(task)
+        task.add_done_callback(self._agent_close_tasks.discard)
 
     async def _process_feature_op(self, op: QueuedFeatureOp) -> None:
         """Dispatch a queued feature op to the appropriate impl method."""
         if op.op_type == "start_init":
-            await self._feature_init_impl(op.channel, op.project_dir, op.feature_name, op.action, op.subdir, op.session_id)
+            await self._feature_init_impl(op.channel, op.project_dir, op.feature_name, op.action, op.subdir,
+                                          op.session_id, agent=op.agent)
         elif op.op_type == "complete":
-            await self._feature_complete_impl(op.channel, op.project_dir, op.feature_name, op.session_id)
+            await self._feature_complete_impl(op.channel, op.project_dir, op.feature_name, op.session_id,
+                                              agent=op.agent)
         elif op.op_type == "reset_context":
-            await self._reset_context_impl(op.channel, op.project_dir, op.feature_name, op.session_id)
+            await self._reset_context_impl(op.channel, op.project_dir, op.feature_name, op.session_id,
+                                           agent=op.agent)
 
     async def _enqueue_feature_op(self, op: QueuedFeatureOp) -> bool:
-        """Enqueue a feature op, sending a queue notification if work is active. Returns True if queued."""
+        """Enqueue a feature op, sending a queue notification if work is active. Returns True if queued.
+
+        Ops issued in an agent thread without an explicit agent get that agent's scope.
+        """
         thread_id = op.channel.id
+        if op.agent is None:
+            op.agent = self._agent_for(thread_id)
         if thread_id not in self._queues:
             self._queues[thread_id] = asyncio.Queue()
         queue = self._queues[thread_id]
@@ -1288,6 +1378,7 @@ class ClaudePromptCog(commands.Cog):
         action: str,
         subdir: str | None = None,
         session_id: str | None = None,
+        agent: Agent | None = None,
     ) -> bool:
         """Queue or immediately start a feature init/resume op. Returns True if queued."""
         op = QueuedFeatureOp(
@@ -1298,6 +1389,7 @@ class ClaudePromptCog(commands.Cog):
             action=action,
             subdir=subdir,
             session_id=session_id,
+            agent=agent,
         )
         return await self._enqueue_feature_op(op)
 
@@ -1307,6 +1399,7 @@ class ClaudePromptCog(commands.Cog):
         project_dir: Path,
         feature_name: str,
         session_id: str,
+        agent: Agent | None = None,
     ) -> bool:
         """Queue or immediately start a feature complete op. Returns True if queued."""
         op = QueuedFeatureOp(
@@ -1315,6 +1408,7 @@ class ClaudePromptCog(commands.Cog):
             project_dir=project_dir,
             feature_name=feature_name,
             session_id=session_id,
+            agent=agent,
         )
         return await self._enqueue_feature_op(op)
 
@@ -1324,6 +1418,7 @@ class ClaudePromptCog(commands.Cog):
         project_dir: Path,
         feature_name: str,
         old_session_id: str | None,
+        agent: Agent | None = None,
     ) -> bool:
         """Queue or immediately run a context reset. Returns True if queued."""
         op = QueuedFeatureOp(
@@ -1332,6 +1427,7 @@ class ClaudePromptCog(commands.Cog):
             project_dir=project_dir,
             feature_name=feature_name,
             session_id=old_session_id,
+            agent=agent,
         )
         return await self._enqueue_feature_op(op)
 
@@ -1341,12 +1437,26 @@ class ClaudePromptCog(commands.Cog):
         project_dir: Path,
         feature_name: str,
         old_session_id: str | None,
+        agent: Agent | None = None,
     ) -> None:
-        """Core logic for /reset-context: clear session state and restart (no queue management)."""
+        """Core logic for /reset-context: clear session state and restart (no queue management).
+
+        agent: reset that agent's session (its state file, its cwd) instead of the project's.
+        """
         thread_id = channel.id
+        agent_id = agent.thread_id if agent is not None else None
+        run_dir = Path(agent.cwd) if agent is not None else project_dir
+        workspace_context = self._build_project_context(include_paths=True)
+        if agent is not None:
+            workspace_context += self._agent_context(agent, agent.project, project_dir, feature_name or None)
 
         from core.state import update_project_state as _ups_reset
-        _ups_reset(project_dir, lambda s: s.__setitem__("default_session_id", None))
+        def _apply_reset(s: dict) -> None:
+            s["default_session_id"] = None
+            if agent_id is not None:
+                sync_agent_record(s, session_id="")
+        _ups_reset(project_dir, _apply_reset, agent_id=agent_id)
+        self._sync_agent(agent_id, session_id="")
 
         if feature_name and old_session_id:
             milestone_prompt = (
@@ -1371,13 +1481,14 @@ class ClaudePromptCog(commands.Cog):
                     runner=self.bot.claude_runner,
                     prompt=milestone_prompt,
                     project_dir=project_dir,
-                    run_dir=project_dir,
+                    run_dir=run_dir,
                     thread_id=thread_id,
                     session_id=old_session_id,
                     resume=True,
                     feature=None,
-                    workspace_context=self._build_project_context(include_paths=True),
+                    workspace_context=workspace_context,
                     display_feature_name=feature_name,
+                    agent_id=agent_id,
                 )
             finally:
                 self._system_run_labels.pop(thread_id, None)
@@ -1392,13 +1503,14 @@ class ClaudePromptCog(commands.Cog):
                     runner=self.bot.claude_runner,
                     prompt=resume_prompt,
                     project_dir=project_dir,
-                    run_dir=project_dir,
+                    run_dir=run_dir,
                     thread_id=thread_id,
                     session_id=None,
                     resume=False,
                     feature=None,
-                    workspace_context=self._build_project_context(include_paths=True),
+                    workspace_context=workspace_context,
                     display_feature_name=feature_name,
+                    agent_id=agent_id,
                 )
             finally:
                 self._system_run_labels.pop(thread_id, None)
@@ -1409,7 +1521,8 @@ class ClaudePromptCog(commands.Cog):
 
         elif feature_name:
             # Feature active but no existing session — fresh resume
-            await self._feature_init_impl(channel, project_dir, feature_name, "resume", session_id=None)
+            await self._feature_init_impl(channel, project_dir, feature_name, "resume", session_id=None,
+                                          agent=agent)
         else:
             # No active feature — state already cleared, notify channel
             await channel.send("Context reset. Fresh session will start on your next prompt.")
@@ -1719,6 +1832,12 @@ class ClaudePromptCog(commands.Cog):
                     None, lambda: _get_default_feat(_bc_project_id_for_gate)
                 )
 
+            # Agent threads may not take a feature another live session holds
+            _default_refusal = await agent_feature_refusal(project_dir, _default_feat_name, agent) if _default_feat_name else None
+            if _default_refusal:
+                await message.channel.send(_default_refusal)
+                return
+
             if _default_feat_name:
                 _existing_names = {f.name for f in features}
                 exists = _default_feat_name in _existing_names
@@ -1729,6 +1848,8 @@ class ClaudePromptCog(commands.Cog):
                 scope_state = _ups_dft(project_dir, _apply_default_feat, agent_id=agent_id)
                 if agent_id is None:
                     state = scope_state
+                else:
+                    self._bind_agent_feature(project_dir, agent_id, _default_feat_name)
                 feature = _PendingFeature(name=_default_feat_name)
                 default_session_id = scope_state.get("default_session_id")
                 _feature_needs_mcp_registration = True
@@ -1748,6 +1869,18 @@ class ClaudePromptCog(commands.Cog):
                 if not feature:
                     await gate_msg.edit(content="*Timed out — prompt cancelled.*", view=None)
                     return
+                if agent_id is not None:
+                    _gate_refusal = await agent_feature_refusal(project_dir, feature.name, agent)
+                    if _gate_refusal:
+                        # Undo the gate's selection in the agent scope and drop the prompt
+                        def _undo_gate(s: dict, _name=feature.name) -> None:
+                            if s.get("active_feature_name") == _name:
+                                s.pop("active_feature_name", None)
+                                s.pop("pending_feature_op", None)
+                        update_project_state(project_dir, _undo_gate, agent_id=agent_id)
+                        await message.channel.send(_gate_refusal)
+                        return
+                    self._bind_agent_feature(project_dir, agent_id, feature.name)
                 # Feature was just selected from the gate — MCP doesn't know about this session yet.
                 # Reload state because the gate callback saved active_feature_name.
                 state = load_project_state(project_dir)
@@ -1888,13 +2021,8 @@ class ClaudePromptCog(commands.Cog):
 
         workspace_context = self._build_project_context(include_paths=True)
         if agent is not None:
-            workspace_context += (
-                f"\n\n## Agent context\n"
-                f"You are agent `{agent.name}` of project `{project.name}`, working in `{agent.cwd}`"
-                + (f" (git worktree, branch `{agent.branch}`)" if agent.worktree else "")
-                + f". Your feature is `{agent.feature_name}`. For EVERY `feature_*` MCP call, pass "
-                f"project_dir='{project_dir}' (the main project directory), never your working directory."
-            )
+            workspace_context += self._agent_context(
+                agent, project.name, project_dir, feature.name if feature else None)
 
         # Determine which MCP registration action to take after the run.
         # The bot registers the session via REST using the real CLI UUID, so Claude

@@ -3,7 +3,7 @@ import logging
 import re
 from pathlib import Path
 
-from core.state import state_path, update_project_state
+from core.state import load_project_state, state_path, update_project_state
 from models.agent import Agent
 
 log = logging.getLogger(__name__)
@@ -43,3 +43,92 @@ def load_agents(project_dir: Path) -> list[Agent]:
 
 def delete_agent_file(project_dir: Path, thread_id: int) -> None:
     state_path(project_dir, thread_id).unlink(missing_ok=True)
+
+
+def sync_agent_record(state: dict, **fields) -> None:
+    """Mirror fields (feature_name, session_id) into the agent record of an agent state dict.
+
+    For use inside an update_project_state(..., agent_id=...) callback. No-op for
+    project state (no "agent" key).
+    """
+    record = state.get("agent")
+    if isinstance(record, dict):
+        record.update(fields)
+
+
+PROJECT_THREAD_LABEL = "the project thread"
+
+
+async def feature_holders(
+    project_dir: Path,
+    exclude_agent_id: int | None = None,
+) -> dict[str, str]:
+    """Map feature name -> human label of who holds it ("agent <name>" / "the project thread").
+
+    feature-mcp only exposes session ids per feature (no owner), so ownership is derived:
+    - an active agent holds its record's feature_name, and any feature with a live
+      (status "active") feature-mcp session equal to its default_session_id/session_id;
+    - the project thread holds the project state's active_feature_name, and any feature
+      with a live session equal to the project's default_session_id.
+    Live sessions nobody in the bot owns (e.g. CLI sessions, stale locks) are ignored.
+    exclude_agent_id: skip that agent (the caller asking on its own behalf).
+    """
+    from core.mcp_client import get_features
+
+    holders: dict[str, str] = {}
+    session_owner: dict[str, str] = {}
+
+    for agent in load_agents(project_dir):
+        if agent.status != "active" or agent.thread_id == exclude_agent_id:
+            continue
+        label = f"agent {agent.name}"
+        if agent.feature_name:
+            holders.setdefault(agent.feature_name, label)
+        agent_state = load_project_state(project_dir, agent.thread_id)
+        for sid in (agent_state.get("default_session_id"), agent.session_id):
+            if sid:
+                session_owner.setdefault(sid, label)
+
+    project_state = load_project_state(project_dir)
+    if project_state.get("active_feature_name"):
+        holders.setdefault(project_state["active_feature_name"], PROJECT_THREAD_LABEL)
+    if project_state.get("default_session_id"):
+        session_owner.setdefault(project_state["default_session_id"], PROJECT_THREAD_LABEL)
+
+    if session_owner:
+        for feat in await get_features(project_dir):
+            name = feat.get("name")
+            if not name or name in holders:
+                continue
+            for sess in feat.get("sessions", []):
+                owner = session_owner.get(sess.get("session_id"))
+                if owner and sess.get("status") == "active":
+                    holders[name] = owner
+                    break
+    return holders
+
+
+async def holder_of_feature(
+    project_dir: Path,
+    feature_name: str,
+    exclude_agent_id: int | None = None,
+) -> str | None:
+    """Return who currently holds feature_name ("agent <name>", "the project thread"), or None."""
+    return (await feature_holders(project_dir, exclude_agent_id)).get(feature_name)
+
+
+async def agent_feature_refusal(project_dir: Path, feature_name: str, agent: Agent | None) -> str | None:
+    """For an agent taking feature_name: a refusal message naming the current holder, else None.
+
+    Project-thread callers (agent None) are never refused - their behavior is unchanged.
+    """
+    if agent is None or not feature_name:
+        return None
+    holder = await holder_of_feature(project_dir, feature_name, exclude_agent_id=agent.thread_id)
+    if holder is None:
+        return None
+    return (
+        f"Feature **`{feature_name}`** is already held by {holder}. "
+        f"An agent can't take over a feature another session is working on - "
+        f"pick another feature or finish it there first."
+    )
