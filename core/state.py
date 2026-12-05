@@ -2,8 +2,9 @@ import json
 import os
 import time
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from models.project import Project
 
@@ -45,18 +46,49 @@ def remove_project(config: dict, name: str) -> dict:
     return config
 
 
-def load_project_state(project_dir: Path) -> dict:
-    state_path = project_dir / ".claude-bot" / "state.json"
-    if state_path.exists():
-        with open(state_path, "r", encoding="utf-8") as f:
+_locks: dict[tuple[str, int | None], threading.RLock] = {}
+_locks_guard = threading.Lock()
+
+
+def state_path(project_dir: Path, agent_id: int | None = None) -> Path:
+    base = Path(project_dir) / ".claude-bot"
+    if agent_id is None:
+        return base / "state.json"
+    return base / "agents" / f"{agent_id}.json"
+
+
+def _get_lock(project_dir: Path, agent_id: int | None) -> threading.RLock:
+    key = (str(Path(project_dir).resolve()), agent_id)
+    with _locks_guard:
+        lock = _locks.get(key)
+        if lock is None:
+            lock = _locks[key] = threading.RLock()
+        return lock
+
+
+def load_project_state(project_dir: Path, agent_id: int | None = None) -> dict:
+    path = state_path(project_dir, agent_id)
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     return {"history": []}
 
 
-def save_project_state(project_dir: Path, state: dict) -> None:
-    bot_dir = project_dir / ".claude-bot"
-    bot_dir.mkdir(exist_ok=True)
-    _atomic_write(bot_dir / "state.json", state)
+def save_project_state(project_dir: Path, state: dict, agent_id: int | None = None) -> None:
+    _atomic_write(state_path(project_dir, agent_id), state)
+
+
+def update_project_state(
+    project_dir: Path,
+    fn: Callable[[dict], None],
+    agent_id: int | None = None,
+) -> dict:
+    """Load state, apply fn (mutates in place), save, and return it, under a lock."""
+    with _get_lock(project_dir, agent_id):
+        state = load_project_state(project_dir, agent_id)
+        fn(state)
+        save_project_state(project_dir, state, agent_id)
+        return state
 
 
 # ── Atomic write with Windows retry ─────────────────────────────────────────
