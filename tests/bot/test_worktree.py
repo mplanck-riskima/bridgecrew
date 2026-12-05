@@ -99,3 +99,39 @@ def test_remove_refuses_outside_root(repo, tmp_path):
 def test_is_dirty_missing_dir_raises(tmp_path):
     with pytest.raises(WorktreeError):
         worktree.is_dirty(tmp_path / "nope")
+
+
+@pytest.mark.parametrize("bad", ["--force", "--detach", "-b", ""])
+def test_create_refuses_option_like_base(repo, bad):
+    with pytest.raises(WorktreeError):
+        worktree.create_worktree(repo, "proj", "opt", bad)
+    assert not worktree.branch_exists(repo, "agent/opt")
+    assert not (repo.parent / ".agent-worktrees" / "proj-opt").exists()
+
+
+def test_is_valid_base(repo):
+    base = worktree.current_branch(repo)
+    assert worktree.is_valid_base(repo, base)
+    assert worktree.is_valid_base(repo, "HEAD")
+    assert not worktree.is_valid_base(repo, "--force")
+    assert not worktree.is_valid_base(repo, "-b")
+    assert not worktree.is_valid_base(repo, "no-such-branch")
+    assert not worktree.is_valid_base(repo, "")
+
+
+def test_create_failure_after_branch_creation_deletes_new_branch(repo):
+    base = worktree.current_branch(repo)
+    blocker = repo.parent / ".agent-worktrees" / "proj-blocked"
+    blocker.mkdir(parents=True)
+    (blocker / "junk.txt").write_text("x")
+    with pytest.raises(WorktreeError):
+        worktree.create_worktree(repo, "proj", "blocked", base)
+    assert not worktree.branch_exists(repo, "agent/blocked")
+    assert (blocker / "junk.txt").exists()
+
+
+def test_delete_branch_refuses_non_agent_branch(repo):
+    base = worktree.current_branch(repo)
+    with pytest.raises(WorktreeError):
+        worktree.delete_branch(repo, base)
+    assert worktree.branch_exists(repo, base)

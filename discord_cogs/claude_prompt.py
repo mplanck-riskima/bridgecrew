@@ -1367,9 +1367,10 @@ class ClaudePromptCog(commands.Cog):
         the task completing the feature right now.
         """
         agent_cog = self.bot.cogs.get("AgentCog")
-        if agent_cog is None:
+        close_agent = getattr(agent_cog, "close_agent", None) if agent_cog is not None else None
+        if close_agent is None:
             return
-        task = asyncio.create_task(agent_cog.close_agent(agent))
+        task = asyncio.create_task(close_agent(agent))
         self._agent_close_tasks.add(task)
         task.add_done_callback(self._agent_close_tasks.discard)
 

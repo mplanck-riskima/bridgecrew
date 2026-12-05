@@ -1,4 +1,5 @@
 """Task 8: /spawn-agent creates a sibling agent thread (optionally a git worktree), with rollback."""
+import asyncio
 import subprocess
 from itertools import count
 from types import SimpleNamespace
@@ -288,7 +289,89 @@ async def test_spawn_refused_for_duplicate_name_or_existing_branch(env):
     assert worktree.branch_exists(env.project_dir, "agent/beta")  # untouched
 
 
+async def test_spawn_refused_when_feature_has_live_cli_session(env, monkeypatch):
+    monkeypatch.setattr(mcp_client, "get_features", AsyncMock(return_value=[
+        {"name": "feat-x", "status": "active",
+         "sessions": [{"session_id": "cli-0123456789abcdef", "status": "active"}]},
+    ]))
+    inter = _interaction(env.project_thread)
+
+    assert await env.cog.spawn(inter, "bob", "feat-x", False, None) is None
+
+    text = _replies(inter)
+    assert "feat-x" in text and "cli-01234567" in text and "not owned by this bot" in text
+    _assert_nothing_created(env)
+
+
+async def test_spawn_ignores_ended_sessions_on_feature(env, monkeypatch):
+    monkeypatch.setattr(mcp_client, "get_features", AsyncMock(return_value=[
+        {"name": "feat-x", "status": "suspended",
+         "sessions": [{"session_id": "old", "status": "suspended"}]},
+    ]))
+    agent = await env.cog.spawn(_interaction(env.project_thread), "bob", "feat-x", False, None)
+    assert agent is not None
+
+
+async def test_concurrent_spawns_on_same_feature_only_one_wins(env):
+    orig = env.parent.create_thread.side_effect
+
+    async def _slow_create(**kwargs):
+        await asyncio.sleep(0)  # yield so the other spawn could interleave
+        await asyncio.sleep(0)
+        return await orig(**kwargs)
+    env.parent.create_thread.side_effect = _slow_create
+    i1, i2 = _interaction(env.project_thread), _interaction(env.project_thread)
+
+    a, b = await asyncio.gather(
+        env.cog.spawn(i1, "one", "shared", False, None),
+        env.cog.spawn(i2, "two", "shared", False, None),
+    )
+
+    assert (a is None) != (b is None)
+    assert len(env.created) == 1
+    assert len(_agent_files(env.project_dir)) == 1
+    assert "agent one" in _replies(i2) or "agent two" in _replies(i1)
+
+
+@pytest.mark.parametrize("bad_base", ["--force", "-b", "no-such-branch"])
+async def test_spawn_rejects_bad_base_branch_up_front(env, bad_base):
+    _init_repo(env.project_dir)
+    inter = _interaction(env.project_thread)
+
+    assert await env.cog.spawn(inter, "alpha", None, True, bad_base) is None
+
+    assert bad_base in _replies(inter)
+    _assert_nothing_created(env)
+    assert not worktree.branch_exists(env.project_dir, "agent/alpha")
+
+
+async def test_schedule_agent_close_tolerates_cog_without_close_agent(env):
+    import discord_cogs.claude_prompt as cp
+    prompt_cog = cp.ClaudePromptCog(env.bot)
+    env.bot.cogs["AgentCog"] = object()  # loaded, but no close_agent yet
+    agent = Agent(thread_id=5001, project="test-project", name="a", feature_name="a",
+                  cwd=str(env.project_dir))
+    prompt_cog._schedule_agent_close(agent)  # must not raise
+    assert prompt_cog._agent_close_tasks == set()
+
+
 # ── rollback ─────────────────────────────────────────────────────────────────
+
+async def test_spawn_cancelled_mid_way_rolls_back_and_reraises(env):
+    _init_repo(env.project_dir)
+    env.prompt_cog.enqueue_feature_init.side_effect = asyncio.CancelledError()
+    inter = _interaction(env.project_thread)
+
+    with pytest.raises(asyncio.CancelledError):
+        await env.cog.spawn(inter, "alpha", None, True, None)
+
+    new = env.created[0]
+    new.delete.assert_awaited()
+    assert not (env.tmp_path / ".agent-worktrees" / "test-project-alpha").exists()
+    assert not worktree.branch_exists(env.project_dir, "agent/alpha")
+    assert _agent_files(env.project_dir) == []
+    assert env.pm.get_agent_by_thread(new.id) is None
+
 
 async def test_spawn_rolls_back_on_feature_start_failure(env):
     _init_repo(env.project_dir)
@@ -321,13 +404,17 @@ async def test_spawn_rolls_back_on_thread_creation_failure(env):
 
 async def test_spawn_rolls_back_on_git_failure(env):
     _init_repo(env.project_dir)
+    # The worktree path is already taken: git creates agent/alpha, then fails on the path.
+    blocker = env.tmp_path / ".agent-worktrees" / "test-project-alpha"
+    blocker.mkdir(parents=True)
+    (blocker / "junk.txt").write_text("x")
     inter = _interaction(env.project_thread)
 
-    assert await env.cog.spawn(inter, "alpha", None, True, "no-such-branch") is None
+    assert await env.cog.spawn(inter, "alpha", None, True, None) is None
 
     env.created[0].delete.assert_awaited()
-    assert not (env.tmp_path / ".agent-worktrees" / "test-project-alpha").exists()
-    assert not worktree.branch_exists(env.project_dir, "agent/alpha")
+    assert (blocker / "junk.txt").exists()  # not ours, untouched
+    assert not worktree.branch_exists(env.project_dir, "agent/alpha")  # branch created by this spawn removed
     assert _agent_files(env.project_dir) == []
     assert env.pm._agents == {}
     env.prompt_cog.enqueue_feature_init.assert_not_awaited()

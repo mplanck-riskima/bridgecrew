@@ -16,6 +16,7 @@ from core.worktree import (
     create_worktree,
     current_branch,
     delete_branch,
+    is_valid_base,
     remove_worktree,
 )
 from discord_cogs import captains_only
@@ -30,8 +31,8 @@ _NOT_IN_PROJECT = "Use `/spawn-agent` inside a project thread (or one of its age
 class AgentCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        # (project, agent name) pairs with a spawn in progress (guards concurrent duplicates)
-        self._spawning: set[tuple[str, str]] = set()
+        # project name -> lock serializing spawns in that project (validate..register is atomic)
+        self._spawn_locks: dict[str, asyncio.Lock] = {}
 
     # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -66,6 +67,23 @@ class AgentCog(commands.Cog):
             except discord.HTTPException as e:
                 log.warning("Could not fetch project thread %s: %s", project.thread_id, e)
         return thread or fallback
+
+    @staticmethod
+    async def _live_session_holding(project_dir: Path, feature_name: str) -> str | None:
+        """Session id of a live feature-mcp session on feature_name, else None.
+
+        Called after agent_feature_refusal, which already names bot-owned holders; any live
+        session left (e.g. a CLI session) would make the agent's background registration
+        refuse, so spawn refuses up front instead.
+        """
+        from core.mcp_client import get_features
+        for feat in await get_features(project_dir):
+            if feat.get("name") != feature_name:
+                continue
+            for sess in feat.get("sessions", []) or []:
+                if sess.get("status") == "active" and sess.get("session_id"):
+                    return str(sess["session_id"])
+        return None
 
     @staticmethod
     def _undo_worktree(project_dir: Path, path: Path, branch: str) -> None:
@@ -112,16 +130,13 @@ class AgentCog(commands.Cog):
             await self._reply(interaction, f"Invalid agent name `{name}`: use letters, digits or dashes.")
             return None
 
-        key = (project.name, agent_name)
-        if key in self._spawning:
-            await self._reply(interaction, f"Agent `{agent_name}` is already being spawned.")
-            return None
-        self._spawning.add(key)
-        try:
+        # Serialize spawns per project: validation reads agent files / feature-mcp, so two
+        # concurrent spawns (same name or same feature) must not both pass it before either
+        # has written its agent file.
+        lock = self._spawn_locks.setdefault(project.name, asyncio.Lock())
+        async with lock:
             return await self._spawn(interaction, channel, project, project_dir, agent_name,
                                      feature, worktree, base_branch)
-        finally:
-            self._spawning.discard(key)
 
     async def _spawn(self, interaction, channel, project, project_dir: Path, agent_name: str,
                      feature: str | None, worktree: bool, base_branch: str | None) -> Agent | None:
@@ -140,6 +155,15 @@ class AgentCog(commands.Cog):
         if refusal:
             await self._reply(interaction, refusal)
             return None
+        live = await self._live_session_holding(project_dir, feature_name)
+        if live:
+            await self._reply(
+                interaction,
+                f"Feature **`{feature_name}`** has a live session not owned by this bot (session "
+                f"`{live[:12]}`, e.g. a CLI session). An agent can't take it over - finish or "
+                f"abandon that session first (`/abandon-feature-sessions`), or pick another feature.",
+            )
+            return None
         exists = any(f.get("name") == feature_name for f in _list_feature_dicts(project_dir))
         action = "resume" if exists else "start"
 
@@ -147,10 +171,14 @@ class AgentCog(commands.Cog):
         branch_name = f"agent/{agent_name}"
         if worktree:
             try:
-                base = base_branch or await asyncio.to_thread(current_branch, project_dir)
+                base = (base_branch or "").strip() or await asyncio.to_thread(current_branch, project_dir)
             except WorktreeError as e:
                 await self._reply(interaction, f"Can't create a worktree: `{project.name}` is not a usable "
                                                f"git repository ({e}).")
+                return None
+            if not await asyncio.to_thread(is_valid_base, project_dir, base):
+                await self._reply(interaction, f"Base branch `{base}` is not a valid branch or commit in "
+                                               f"`{project.name}`.")
                 return None
             if await asyncio.to_thread(branch_exists, project_dir, branch_name):
                 await self._reply(interaction, f"Branch `{branch_name}` already exists. Pick another agent "
@@ -229,6 +257,11 @@ class AgentCog(commands.Cog):
             step = f"{'resuming' if exists else 'starting'} feature `{feature_name}`"
             undo.append(("clear agent queue", lambda: self._drop_queue(prompt_cog, thread.id)))
             await prompt_cog.enqueue_feature_init(thread, project_dir, feature_name, action, agent=agent)
+        except asyncio.CancelledError:
+            # Cancelled mid-spawn (e.g. shutdown): still undo what was created, then propagate.
+            log.warning("/spawn-agent %s cancelled while %s; rolling back", agent_name, step)
+            await self._rollback(undo)
+            raise
         except Exception as e:
             log.exception("/spawn-agent %s failed while %s", agent_name, step)
             failed = await self._rollback(undo)

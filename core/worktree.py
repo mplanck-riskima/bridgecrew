@@ -33,12 +33,22 @@ def branch_exists(project_dir: Path, branch: str) -> bool:
     return r.returncode == 0
 
 
+def is_valid_base(project_dir: Path, base: str) -> bool:
+    """True iff base is a non-option ref that resolves to a commit in project_dir."""
+    if not base or base.startswith("-"):
+        return False
+    r = _git(project_dir, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{base}^{{commit}}")
+    return r.returncode == 0
+
+
 def create_worktree(
     project_dir: Path, project: str, name: str, base_branch: str
 ) -> tuple[Path, str]:
     project_dir = Path(project_dir)
     if not _valid(project) or not _valid(name):
         raise WorktreeError(f"Invalid project/name (path escapes): {project!r} {name!r}")
+    if not base_branch or base_branch.startswith("-"):
+        raise WorktreeError(f"Invalid base branch: {base_branch!r}")
     root = (project_dir / ".." / ".agent-worktrees").resolve()
     path = (root / f"{project}-{name}").resolve()
     if path.parent != root or path.name != f"{project}-{name}":
@@ -47,8 +57,13 @@ def create_worktree(
     if branch_exists(project_dir, branch):
         raise WorktreeError(f"Branch '{branch}' already exists")
     root.mkdir(parents=True, exist_ok=True)
-    r = _git(project_dir, "worktree", "add", str(path), "-b", branch, base_branch)
+    # "--" ends option parsing: neither the path nor the base can be read as a flag.
+    r = _git(project_dir, "worktree", "add", "-b", branch, "--", str(path), base_branch)
     if r.returncode != 0:
+        # git creates the branch before checking out; a failure after that (e.g. the path
+        # already exists) leaves it behind. It did not exist above, so it is ours to delete.
+        if branch_exists(project_dir, branch):
+            _git(project_dir, "branch", "-D", branch)
         raise WorktreeError(r.stderr.strip())
     return path, branch
 
