@@ -264,12 +264,10 @@ class StatusCog(commands.Cog):
             await interaction.response.send_message("This thread isn't linked to a project.", ephemeral=True)
             return
 
-        from core.state import load_project_state, save_project_state
+        from core.state import update_project_state
 
         project_dir = self.bot.project_manager.get_project_dir(project)
-        state = load_project_state(project_dir)
-        state["preferred_model"] = model
-        save_project_state(project_dir, state)
+        update_project_state(project_dir, lambda s: s.__setitem__("preferred_model", model))
 
         await interaction.response.send_message(f"Model set to `{model}` for `{project.name}`.")
 

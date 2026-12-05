@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core.bridgecrew_client import list_prompts, assign_project_persona
-from core.state import load_project_state, save_project_state
+from core.state import load_project_state, update_project_state
 from discord_cogs import captains_only
 
 
@@ -49,9 +49,7 @@ class CrewMemberView(discord.ui.View):
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, lambda: assign_project_persona(self.project_id, None))
         # Clear from project state
-        state = load_project_state(self.project_dir)
-        state.pop("persona_name", None)
-        save_project_state(self.project_dir, state)
+        update_project_state(self.project_dir, lambda s: s.pop("persona_name", None))
         await interaction.response.edit_message(content="Persona cleared. Using default voice.", view=None)
 
 
@@ -84,9 +82,7 @@ class SeriesSelect(discord.ui.Select):
 
         if success:
             # Save persona name to project state for /status display
-            state = load_project_state(self.project_dir)
-            state["persona_name"] = name
-            save_project_state(self.project_dir, state)
+            update_project_state(self.project_dir, lambda s: s.__setitem__("persona_name", name))
             await interaction.response.edit_message(content=f"Persona set to **{name}**.", view=None)
         else:
             await interaction.response.edit_message(content=f"Failed to assign persona. Is the dashboard running?", view=None)

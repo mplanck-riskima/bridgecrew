@@ -6,7 +6,7 @@ from discord.ext import commands
 from pathlib import Path
 
 from core.bridgecrew_client import report_feature_completed, report_feature_started
-from core.state import load_project_state, save_project_state
+from core.state import load_project_state, update_project_state
 from discord_cogs import captains_only
 from models.feature import Feature
 
@@ -122,6 +122,7 @@ def _scan_and_autofix_project(project_dir: Path) -> dict:
                     pass
 
     # Auto-fix 3: active_feature_name in state doesn't match any real active feature
+    cleared_active_feat: str | None = None
     active_feat_name = state.get("active_feature_name")
     if active_feat_name:
         matching_active = any(
@@ -132,6 +133,7 @@ def _scan_and_autofix_project(project_dir: Path) -> dict:
             state.pop("active_feature_name", None)
             state.pop("pending_feature_op", None)
             state_dirty = True
+            cleared_active_feat = active_feat_name
             auto_fixed.append(f"Cleared stale `active_feature_name` from project state (was `{active_feat_name}`)")
 
     # Auto-fix 4: stale _session_cost_* accumulators for sessions no longer in active/suspended features
@@ -153,7 +155,13 @@ def _scan_and_autofix_project(project_dir: Path) -> dict:
         auto_fixed.append(f"Pruned {len(stale_cost_keys)} stale session-cost accumulator(s)")
 
     if state_dirty:
-        save_project_state(project_dir, state)
+        def _apply_autofix(s: dict) -> None:
+            if cleared_active_feat is not None and s.get("active_feature_name") == cleared_active_feat:
+                s.pop("active_feature_name", None)
+                s.pop("pending_feature_op", None)
+            for k in stale_cost_keys:
+                s.pop(k, None)
+        update_project_state(project_dir, _apply_autofix)
 
     # Re-read after file-level fixes so the multiple_active check sees fresh state
     feat_dicts = _list_feature_dicts(project_dir)
@@ -325,12 +333,11 @@ class DiscardConfirmView(discord.ui.View):
         results.append("Removed from feature tracking")
 
         # Clear the active feature name from project state if it matches the discarded feature
-        from core.state import load_project_state as _lps_d, save_project_state as _sps_d
-        _dstate = _lps_d(self.project_dir)
-        if _dstate.get("active_feature_name") == self.feature_name:
-            _dstate.pop("active_feature_name", None)
-            _dstate.pop("pending_feature_op", None)
-            _sps_d(self.project_dir, _dstate)
+        def _apply_discard(s: dict) -> None:
+            if s.get("active_feature_name") == self.feature_name:
+                s.pop("active_feature_name", None)
+                s.pop("pending_feature_op", None)
+        update_project_state(self.project_dir, _apply_discard)
 
         await interaction.response.edit_message(
             content=f"**Discarded `{self.feature_name}`.**\n" + "\n".join(f"- {r}" for r in results),

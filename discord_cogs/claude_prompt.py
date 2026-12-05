@@ -143,7 +143,7 @@ class FeatureGateSelect(discord.ui.Select):
             return
 
         # Resume or create Bugs & Fixes / existing feature
-        from core.state import load_project_state, save_project_state as _save_ps
+        from core.state import update_project_state as _ups
         _existing_names = set()
         _features_dir = self.project_dir / ".claude" / "features"
         if _features_dir.exists():
@@ -156,10 +156,10 @@ class FeatureGateSelect(discord.ui.Select):
                     pass
         exists = choice in _existing_names
 
-        _state = load_project_state(self.project_dir)
-        _state["pending_feature_op"] = {"action": "resume" if exists else "start", "name": choice}
-        _state["active_feature_name"] = choice
-        _save_ps(self.project_dir, _state)
+        def _apply_gate(s: dict) -> None:
+            s["pending_feature_op"] = {"action": "resume" if exists else "start", "name": choice}
+            s["active_feature_name"] = choice
+        _ups(self.project_dir, _apply_gate)
         self.selected_feature = _PendingFeature(name=choice)
 
         scope = ""
@@ -183,11 +183,11 @@ class NewFeatureModal(discord.ui.Modal, title="New Feature"):
         if not name:
             await interaction.response.send_message("Feature name cannot be empty.", ephemeral=True)
             return
-        from core.state import load_project_state, save_project_state as _save_ps_modal
-        _state = load_project_state(self.gate_select.project_dir)
-        _state["pending_feature_op"] = {"action": "start", "name": name}
-        _state["active_feature_name"] = name
-        _save_ps_modal(self.gate_select.project_dir, _state)
+        from core.state import update_project_state as _ups_modal
+        def _apply_modal(s: dict) -> None:
+            s["pending_feature_op"] = {"action": "start", "name": name}
+            s["active_feature_name"] = name
+        _ups_modal(self.gate_select.project_dir, _apply_modal)
         self.gate_select.selected_feature = _PendingFeature(name=name)
         await interaction.response.edit_message(
             content=f"Started feature **`{name}`**. Processing prompt...",
@@ -724,13 +724,13 @@ class ClaudePromptCog(commands.Cog):
                     print(flush=True)  # final newline after streaming
                     # Persist session_id and model (single load+save)
                     if event.session_id or event.model:
-                        from core.state import load_project_state, save_project_state
-                        state = load_project_state(project_dir)
-                        if event.session_id:
-                            state["default_session_id"] = event.session_id
-                        if event.model:
-                            state["model"] = event.model
-                        save_project_state(project_dir, state)
+                        from core.state import update_project_state as _ups_result
+                        def _apply_result(s: dict, _ev=event) -> None:
+                            if _ev.session_id:
+                                s["default_session_id"] = _ev.session_id
+                            if _ev.model:
+                                s["model"] = _ev.model
+                        _ups_result(project_dir, _apply_result)
 
                     # If Claude rotated the session ID (--resume creates a new file),
                     # re-register with MCP so get_session_feature finds it next time
@@ -775,12 +775,14 @@ class ClaudePromptCog(commands.Cog):
                         _new_accumulated = event.cost_usd or 0.0
                         _session_cost_key = f"_session_cost_{last_session_id}" if last_session_id else None
                         if _session_cost_key:
-                            from core.state import load_project_state, save_project_state as _sps
-                            _cost_state = load_project_state(project_dir)
-                            _prev_accumulated = float(_cost_state.get(_session_cost_key, 0.0))
-                            _cost = max(0.0, _new_accumulated - _prev_accumulated)
-                            _cost_state[_session_cost_key] = _new_accumulated
-                            _sps(project_dir, _cost_state)
+                            from core.state import update_project_state as _ups_cost
+                            _cost_box: list[float] = []
+                            def _apply_cost(s: dict, _k=_session_cost_key, _new=_new_accumulated) -> None:
+                                _prev_accumulated = float(s.get(_k, 0.0))
+                                _cost_box.append(max(0.0, _new - _prev_accumulated))
+                                s[_k] = _new
+                            _ups_cost(project_dir, _apply_cost)
+                            _cost = _cost_box[0]
                         else:
                             _cost = _new_accumulated
                         if feature and last_session_id:
@@ -1104,11 +1106,11 @@ class ClaudePromptCog(commands.Cog):
             else:
                 await _resume_fs(project_dir, last_sid, feature_name)
             # Update state so active_feature_name always reflects the current feature
-            from core.state import load_project_state as _lps_init_upd, save_project_state as _sps_init_upd
-            _init_state = _lps_init_upd(project_dir)
-            _init_state["active_feature_name"] = feature_name
-            _init_state.pop("pending_feature_op", None)
-            _sps_init_upd(project_dir, _init_state)
+            from core.state import update_project_state as _ups_init
+            def _apply_init(s: dict) -> None:
+                s["active_feature_name"] = feature_name
+                s.pop("pending_feature_op", None)
+            _ups_init(project_dir, _apply_init)
             # Register new features in the dashboard (start only — resume reuses existing record)
             if action == "start":
                 _project = self.bot.project_manager.get_project_by_thread(channel.id)
@@ -1173,11 +1175,11 @@ class ClaudePromptCog(commands.Cog):
             if _sid:
                 await _complete_feature(project_dir, _sid)
             # Clear the active feature name from project state so the gate fires correctly
-            from core.state import load_project_state as _lps_c, save_project_state as _sps_c
-            _cstate = _lps_c(project_dir)
-            _cstate.pop("active_feature_name", None)
-            _cstate.pop("pending_feature_op", None)
-            _sps_c(project_dir, _cstate)
+            from core.state import update_project_state as _ups_c
+            def _apply_complete(s: dict) -> None:
+                s.pop("active_feature_name", None)
+                s.pop("pending_feature_op", None)
+            _ups_c(project_dir, _apply_complete)
             # Report completion + markdown to dashboard
             _project = self.bot.project_manager.get_project_by_thread(channel.id)
             if _project:
@@ -1312,10 +1314,8 @@ class ClaudePromptCog(commands.Cog):
         """Core logic for /reset-context: clear session state and restart (no queue management)."""
         thread_id = channel.id
 
-        from core.state import load_project_state as _lps, save_project_state as _sps
-        state = _lps(project_dir)
-        state["default_session_id"] = None
-        _sps(project_dir, state)
+        from core.state import update_project_state as _ups_reset
+        _ups_reset(project_dir, lambda s: s.__setitem__("default_session_id", None))
 
         if feature_name and old_session_id:
             milestone_prompt = (
@@ -1653,8 +1653,8 @@ class ClaudePromptCog(commands.Cog):
                         else:
                             # Feature was completed/discarded — clear the stale state entry
                             state.pop("active_feature_name", None)
-                            from core.state import save_project_state as _sps_clear
-                            _sps_clear(project_dir, state)
+                            from core.state import update_project_state as _ups_clear
+                            _ups_clear(project_dir, lambda s: s.pop("active_feature_name", None))
                     except Exception:
                         pass
                 if not feature and _active_feat_name:
@@ -1681,13 +1681,12 @@ class ClaudePromptCog(commands.Cog):
             if _default_feat_name:
                 _existing_names = {f.name for f in features}
                 exists = _default_feat_name in _existing_names
-                from core.state import load_project_state as _lps_dft, save_project_state as _sps_dft
-                _dft_state = _lps_dft(project_dir)
-                _dft_state["pending_feature_op"] = {"action": "resume" if exists else "start", "name": _default_feat_name}
-                _dft_state["active_feature_name"] = _default_feat_name
-                _sps_dft(project_dir, _dft_state)
+                from core.state import update_project_state as _ups_dft
+                def _apply_default_feat(s: dict) -> None:
+                    s["pending_feature_op"] = {"action": "resume" if exists else "start", "name": _default_feat_name}
+                    s["active_feature_name"] = _default_feat_name
+                state = _ups_dft(project_dir, _apply_default_feat)
                 feature = _PendingFeature(name=_default_feat_name)
-                state = load_project_state(project_dir)
                 default_session_id = state.get("default_session_id")
                 _feature_needs_mcp_registration = True
             else:
@@ -1760,8 +1759,8 @@ class ClaudePromptCog(commands.Cog):
                 lambda: _update_project(bridgecrew_project_id, {"discord_channel_id": _channel_id_str}),
             )
             state["discord_channel_registered"] = True
-            from core.state import save_project_state as _save_state
-            _save_state(project_dir, state)
+            from core.state import update_project_state as _ups_reg
+            _ups_reg(project_dir, lambda s: s.__setitem__("discord_channel_registered", True))
 
         # Report the user's message to the activity feed (fire-and-forget)
         if bridgecrew_project_id:
