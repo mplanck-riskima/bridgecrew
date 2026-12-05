@@ -77,5 +77,25 @@ def test_path_stays_under_agent_worktrees(repo):
     path, _ = worktree.create_worktree(repo, "proj", "zeta", base)
     root = (repo.parent / ".agent-worktrees").resolve()
     assert path.resolve().parent == root
+
+
+@pytest.mark.parametrize("bad", ["../../escape", "x/../y", "..", "a/b"])
+def test_create_rejects_escaping_name(repo, bad):
+    base = worktree.current_branch(repo)
+    with pytest.raises(WorktreeError, match="escapes|nvalid"):
+        worktree.create_worktree(repo, "proj", bad, base)
+    assert not (repo.parent / ".agent-worktrees").exists()
+    assert not (repo.parent / "escape").exists()
+    out = subprocess.run(["git", "branch", "--list", "agent/*"], cwd=repo,
+                         capture_output=True, text=True).stdout
+    assert out.strip() == ""
+
+
+def test_remove_refuses_outside_root(repo, tmp_path):
+    with pytest.raises(WorktreeError, match="escapes"):
+        worktree.remove_worktree(repo, tmp_path)
+
+
+def test_is_dirty_missing_dir_raises(tmp_path):
     with pytest.raises(WorktreeError):
-        worktree.create_worktree(repo, "proj", "../../escape", base)
+        worktree.is_dirty(tmp_path / "nope")

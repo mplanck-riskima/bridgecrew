@@ -1,10 +1,18 @@
 """Synchronous git worktree helpers for per-agent isolated checkouts."""
+import re
 import subprocess
 from pathlib import Path
 
 
 class WorktreeError(Exception):
     """Raised when a git worktree operation fails; carries git's stderr."""
+
+
+_SAFE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _valid(part: str) -> bool:
+    return bool(_SAFE.match(part)) and ".." not in part
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
@@ -29,9 +37,11 @@ def create_worktree(
     project_dir: Path, project: str, name: str, base_branch: str
 ) -> tuple[Path, str]:
     project_dir = Path(project_dir)
+    if not _valid(project) or not _valid(name):
+        raise WorktreeError(f"Invalid project/name (path escapes): {project!r} {name!r}")
     root = (project_dir / ".." / ".agent-worktrees").resolve()
     path = (root / f"{project}-{name}").resolve()
-    if path.parent != root:
+    if path.parent != root or path.name != f"{project}-{name}":
         raise WorktreeError(f"Worktree path escapes {root}: {path}")
     branch = f"agent/{name}"
     if branch_exists(project_dir, branch):
@@ -44,6 +54,8 @@ def create_worktree(
 
 
 def is_dirty(worktree: Path) -> bool:
+    if not Path(worktree).is_dir():
+        raise WorktreeError(f"Worktree directory missing: {worktree}")
     r = _git(worktree, "status", "--porcelain")
     if r.returncode != 0:
         raise WorktreeError(r.stderr.strip())
@@ -51,6 +63,9 @@ def is_dirty(worktree: Path) -> bool:
 
 
 def remove_worktree(project_dir: Path, worktree: Path) -> None:
+    root = (Path(project_dir) / ".." / ".agent-worktrees").resolve()
+    if Path(worktree).resolve().parent != root:
+        raise WorktreeError(f"Worktree {worktree} is not under {root} (escapes)")
     if is_dirty(worktree):
         raise WorktreeError(f"Worktree {worktree} has uncommitted changes")
     r = _git(project_dir, "worktree", "remove", str(worktree))
