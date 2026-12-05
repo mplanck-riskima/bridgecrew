@@ -53,6 +53,15 @@ def create_worktree(
     return path, branch
 
 
+def delete_branch(project_dir: Path, branch: str) -> None:
+    """Force-delete a local agent branch (only used to roll back a branch a spawn just created)."""
+    if not branch.startswith("agent/") or not _valid(branch[len("agent/"):]):
+        raise WorktreeError(f"Refusing to delete non-agent branch {branch!r}")
+    r = _git(project_dir, "branch", "-D", branch)
+    if r.returncode != 0:
+        raise WorktreeError(r.stderr.strip())
+
+
 def is_dirty(worktree: Path) -> bool:
     if not Path(worktree).is_dir():
         raise WorktreeError(f"Worktree directory missing: {worktree}")

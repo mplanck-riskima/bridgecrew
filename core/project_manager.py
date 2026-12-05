@@ -52,6 +52,10 @@ class ProjectManager:
     def register_agent(self, agent: Agent) -> None:
         self._thread_to_agent[agent.thread_id] = agent
 
+    def unregister_agent(self, thread_id: int) -> None:
+        """Forget an agent in memory without touching its file (spawn rollback)."""
+        self._thread_to_agent.pop(thread_id, None)
+
     def close_agent_record(self, thread_id: int) -> None:
         agent = self._thread_to_agent.pop(thread_id, None)
         if agent is None:

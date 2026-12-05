@@ -31,10 +31,16 @@ class FakeProjectManager:
     def register_agent(self, agent) -> None:
         self._agents[agent.thread_id] = agent
 
+    def unregister_agent(self, thread_id: int) -> None:
+        self._agents.pop(thread_id, None)
+
     def close_agent_record(self, thread_id: int) -> None:
         agent = self._agents.pop(thread_id, None)
         if agent is not None:
             agent.status = "closed"
+
+    def agents_for_project(self, name: str) -> list:
+        return [a for a in self._agents.values() if a.project == name]
 
     def get_project_dir(self, project) -> Path:
         return self.workspace / project.name

@@ -41,6 +41,33 @@ def _fuzzy_score(query: str, name: str) -> float:
     return difflib.SequenceMatcher(None, q, n).ratio()
 
 
+def feature_autocomplete_choices(project_dir: Path, current: str) -> list[app_commands.Choice[str]]:
+    """Fuzzy-matched feature-name choices (active/suspended first), shared by
+    /resume-feature and /spawn-agent."""
+    _feat_dicts = _list_feature_dicts(project_dir)
+    STATUS_ORDER = {"active": 0, "suspended": 1, "completed": 2}
+    scored = sorted(
+        _feat_dicts,
+        key=lambda f: (
+            STATUS_ORDER.get(f.get("status", "completed"), 3),
+            -_fuzzy_score(current, f.get("name", "")),
+        ),
+    )
+    MIN_SCORE = 0.3
+    results = []
+    for f in scored:
+        feat_name = f.get("name", "")
+        score = _fuzzy_score(current, feat_name)
+        if current and score < MIN_SCORE:
+            continue
+        status = f.get("status", "?")
+        label = f"{feat_name} [{status}]"[:100]
+        results.append(app_commands.Choice(name=label, value=feat_name))
+        if len(results) >= 25:
+            break
+    return results
+
+
 # ── Repair Project Helpers ─────────────────────────────────────────────────────
 
 def _feature_snake(name: str) -> str:
@@ -983,28 +1010,7 @@ class FeaturesCog(commands.Cog):
         project, project_dir, agent = self._resolve_project(interaction)
         if not project:
             return []
-        _feat_dicts = _list_feature_dicts(project_dir)
-        STATUS_ORDER = {"active": 0, "suspended": 1, "completed": 2}
-        scored = sorted(
-            _feat_dicts,
-            key=lambda f: (
-                STATUS_ORDER.get(f.get("status", "completed"), 3),
-                -_fuzzy_score(current, f.get("name", "")),
-            ),
-        )
-        MIN_SCORE = 0.3
-        results = []
-        for f in scored:
-            feat_name = f.get("name", "")
-            score = _fuzzy_score(current, feat_name)
-            if current and score < MIN_SCORE:
-                continue
-            status = f.get("status", "?")
-            label = f"{feat_name} [{status}]"[:100]
-            results.append(app_commands.Choice(name=label, value=feat_name))
-            if len(results) >= 25:
-                break
-        return results
+        return feature_autocomplete_choices(project_dir, current)
 
     @captains_only()
     @app_commands.command(name="complete-feature", description="Mark a feature as completed")

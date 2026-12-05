@@ -86,6 +86,7 @@ class ClaudeBot(commands.Bot):
         await self.load_extension("discord_cogs.status")
         await self.load_extension("discord_cogs.voice")
         await self.load_extension("discord_cogs.personas")
+        await self.load_extension("discord_cogs.agents")
 
         @self.tree.error
         async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
