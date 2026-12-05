@@ -72,14 +72,18 @@ class StatusCog(commands.Cog):
                 return
 
             project_dir = self.bot.project_manager.get_project_dir(project)
+            prompt_cog = self.bot.cogs.get("ClaudePromptCog")
+            agent = prompt_cog._agent_for(channel.id) if prompt_cog else None
+            agent_id = agent.thread_id if agent is not None else None
             import json as _json
             from core.state import load_project_state as _lps_st
-            _st_state = _lps_st(project_dir)
+            _st_state = _lps_st(project_dir, agent_id)
             _default_sid = _st_state.get("default_session_id")
             _features_dir = project_dir / ".claude" / "features"
             feature = None
             # Prefer the feature whose session matches default_session_id
-            if _default_sid and _features_dir.exists():
+            # (agent threads use only their own binding, never the project's fallbacks)
+            if agent is None and _default_sid and _features_dir.exists():
                 from models.feature import Feature as _Feature
                 for _fp in sorted(_features_dir.glob("*.json")):
                     try:
@@ -94,7 +98,7 @@ class StatusCog(commands.Cog):
                     except Exception:
                         pass
             # Fallback: any active feature
-            if feature is None and _features_dir.exists():
+            if agent is None and feature is None and _features_dir.exists():
                 from models.feature import Feature as _Feature
                 for _fp in sorted(_features_dir.glob("*.json")):
                     try:
@@ -106,7 +110,10 @@ class StatusCog(commands.Cog):
                         pass
             active_info = self.bot.claude_runner.get_active_info(channel.id)
 
-            lines = [f"**Status for `{project.name}`:**"]
+            if agent is not None:
+                lines = [f"**Status for agent `{agent.name}` (`{project.name}`):**"]
+            else:
+                lines = [f"**Status for `{project.name}`:**"]
             if active_info:
                 prompt_text, elapsed = active_info
                 preview = prompt_text[:120] + ("…" if len(prompt_text) > 120 else "")
@@ -114,16 +121,24 @@ class StatusCog(commands.Cog):
                 lines.append(f"- Prompt: \"{preview}\"")
             else:
                 lines.append("- Claude: idle")
-            if feature:
+            if agent is not None:
+                _feat_name = _st_state.get("active_feature_name") or agent.feature_name
+                lines.append(f"- Active feature: `{_feat_name}`" if _feat_name else "- No active feature")
+                if _default_sid:
+                    lines.append(f"- Session: `{_default_sid[:8]}...`")
+                if agent.branch:
+                    lines.append(f"- Branch: `{agent.branch}`")
+                lines.append(f"- Cwd: `{agent.cwd}`")
+                if agent.worktree:
+                    lines.append(f"- Worktree: `{agent.worktree}`")
+            elif feature:
                 scope = f" (in `{feature.subdir}/`)" if feature.subdir else ""
                 lines.append(f"- Active feature: `{feature.name}`{scope}")
                 lines.append(f"- Session: `{feature.session_id[:8]}...`")
             else:
                 lines.append("- No active feature")
 
-            from core.state import load_project_state
-
-            state = load_project_state(project_dir)
+            state = _st_state
 
             # Show persona
             persona_name = state.get("persona_name")
@@ -267,6 +282,14 @@ class StatusCog(commands.Cog):
         from core.state import update_project_state
 
         project_dir = self.bot.project_manager.get_project_dir(project)
+        prompt_cog = self.bot.cogs.get("ClaudePromptCog")
+        agent = prompt_cog._agent_for(channel.id) if prompt_cog else None
+        if agent is not None:
+            # Agent threads keep their own model preference; the project's is untouched
+            update_project_state(project_dir, lambda s: s.__setitem__("preferred_model", model),
+                                 agent_id=agent.thread_id)
+            await interaction.response.send_message(f"Model set to `{model}` for agent `{agent.name}`.")
+            return
         update_project_state(project_dir, lambda s: s.__setitem__("preferred_model", model))
 
         await interaction.response.send_message(f"Model set to `{model}` for `{project.name}`.")
