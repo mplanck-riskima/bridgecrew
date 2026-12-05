@@ -104,7 +104,10 @@ def create_api_router(store: FeatureStore) -> APIRouter:
         # Suspend any OTHER active features on this project (single-feature workflow)
         for _other in store.list_features(pdir):
             if _other.get("status") == "active" and _other.get("name") != feature_name:
-                _suspend_feature(store, pdir, _other)
+                # Keep features held by a different live session active
+                _holder = store.get_active_session_for_feature(pdir, _other.get("name"))
+                if _holder is None or _holder == session_id:
+                    _suspend_feature(store, pdir, _other)
 
         # Conflict check
         conflict_sid = store.get_active_session_for_feature(pdir, feature_name)
@@ -157,7 +160,10 @@ def create_api_router(store: FeatureStore) -> APIRouter:
         # Suspend any OTHER active features on this project (single-feature workflow)
         for _other in store.list_features(pdir):
             if _other.get("status") == "active" and _other.get("name") != body.feature_name:
-                _suspend_feature(store, pdir, _other)
+                # Keep features held by a different live session active
+                _holder = store.get_active_session_for_feature(pdir, _other.get("name"))
+                if _holder is None or _holder == session_id:
+                    _suspend_feature(store, pdir, _other)
 
         now = _now_iso()
         data["status"] = "active"

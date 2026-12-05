@@ -315,3 +315,69 @@ def test_abandon_sessions_endpoint_unknown_project(client):
     c, store, tmp_project = client
     r = c.post(f"/api/projects/{_encode('/nope')}/features/any/abandon-sessions")
     assert r.status_code == 404
+
+
+# --- multi-session: features held by other live sessions stay active ---
+
+def _seed_active(store, pdir, name, sid):
+    now = _now_iso()
+    store.write_feature(pdir, name, {
+        "name": name, "status": "active", "session_id": sid,
+        "sessions": [{"session_id": sid, "session_start": now,
+                       "source": "rest", "status": "active"}],
+        "milestones": [], "started_at": now, "completed_at": None,
+        "total_cost_usd": 0.0, "total_input_tokens": 0, "total_output_tokens": 0,
+    })
+    store.register_session(pdir, sid, name)
+
+
+def _start(c, pdir, name, sid):
+    return c.post(f"/api/projects/{_encode(pdir)}/features/{name}/start",
+                  json={"session_id": sid})
+
+
+def test_start_does_not_suspend_feature_held_by_other_live_session(client):
+    c, store, pdir = client
+    _seed_active(store, pdir, "feat-a", "sess-a")
+    assert _start(c, pdir, "feat-b", "sess-b").json()["status"] == "started"
+    assert store.read_feature(pdir, "feat-a")["status"] == "active"
+    assert store.get_active_session_for_feature(pdir, "feat-a") == "sess-a"
+    assert store.read_feature(pdir, "feat-b")["status"] == "active"
+
+
+def test_start_still_suspends_orphaned_active_feature(client):
+    c, store, pdir = client
+    now = _now_iso()
+    store.write_feature(pdir, "feat-a", {
+        "name": "feat-a", "status": "active", "session_id": "gone",
+        "sessions": [], "milestones": [], "started_at": now, "completed_at": None,
+        "total_cost_usd": 0.0, "total_input_tokens": 0, "total_output_tokens": 0,
+    })
+    assert store.get_active_session_for_feature(pdir, "feat-a") is None
+    _start(c, pdir, "feat-b", "sess-b")
+    assert store.read_feature(pdir, "feat-a")["status"] == "suspended"
+
+
+def test_resume_does_not_suspend_feature_held_by_other_live_session(client):
+    c, store, pdir = client
+    _seed_active(store, pdir, "feat-a", "sess-a")
+    now = _now_iso()
+    store.write_feature(pdir, "feat-b", {
+        "name": "feat-b", "status": "suspended", "sessions": [], "milestones": [],
+        "started_at": now, "completed_at": None,
+        "total_cost_usd": 0.0, "total_input_tokens": 0, "total_output_tokens": 0,
+    })
+    r = c.post(f"/api/projects/{_encode(pdir)}/sessions/sess-b/resume",
+               json={"feature_name": "feat-b"})
+    assert r.status_code == 200
+    assert store.read_feature(pdir, "feat-a")["status"] == "active"
+    assert store.get_active_session_for_feature(pdir, "feat-a") == "sess-a"
+    assert store.read_feature(pdir, "feat-b")["status"] == "active"
+
+
+def test_same_session_switching_features_still_suspends_previous(client):
+    c, store, pdir = client
+    _start(c, pdir, "feat-a", "sess-a")
+    _start(c, pdir, "feat-b", "sess-a")
+    assert store.read_feature(pdir, "feat-a")["status"] == "suspended"
+    assert store.read_feature(pdir, "feat-b")["status"] == "active"
