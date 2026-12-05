@@ -31,10 +31,11 @@ class ProjectUpdate(BaseModel):
 
 
 @router.get("/projects")
-def list_projects() -> list[dict]:
-    """Return all projects with feature counts."""
+def list_projects(include_archived: bool = False) -> list[dict]:
+    """Return projects with feature counts. Archived projects are hidden unless include_archived=true."""
+    query = {} if include_archived else {"status": {"$ne": "archived"}}
     projects = list(projects_col().find(
-        {"status": {"$ne": "archived"}},
+        query,
         {"_id": 0},
     ).sort("created_at", DESCENDING))
 

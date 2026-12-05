@@ -39,6 +39,36 @@ class ProjectManager:
             return self._projects.get(name)
         return None
 
+    async def archive_project_thread(self, bot: discord.Client, project_name: str, thread_id: int | None) -> str:
+        """Post a closing note, then archive and lock a project's thread.
+
+        Never raises. Returns a short status: "archived", "already archived",
+        "not found", "no thread", or "failed".
+        """
+        if not thread_id:
+            return "no thread"
+        thread = bot.get_channel(thread_id)
+        if thread is None:
+            try:
+                thread = await bot.fetch_channel(thread_id)
+            except discord.NotFound:
+                return "not found"
+            except discord.HTTPException as e:
+                log.warning("Failed to fetch thread %s for %s: %s", thread_id, project_name, e)
+                return "failed"
+        if not isinstance(thread, discord.Thread):
+            return "not found"
+        if thread.archived and thread.locked:
+            return "already archived"
+        try:
+            if not thread.archived:
+                await thread.send(f"Project `{project_name}` has been archived. This thread is now closed.")
+            await thread.edit(archived=True, locked=True)
+            return "archived"
+        except discord.HTTPException as e:
+            log.warning("Failed to archive thread %s for %s: %s", thread_id, project_name, e)
+            return "failed"
+
     def get_project_dir(self, project: Project) -> Path:
         return self.workspace / project.name
 
@@ -78,7 +108,21 @@ class ProjectManager:
         discovered = self.discover_projects()
         results: dict[str, str] = {}
 
+        # Projects archived in the dashboard: close their threads and skip normal sync
+        # (otherwise the loop below would unarchive the thread or create a duplicate project).
+        from core.bridgecrew_client import get_projects as _dash_projects
+        archived_names = {
+            p.get("name")
+            for p in _dash_projects(include_archived=True)
+            if p.get("status") == "archived"
+        }
+
         for name in discovered:
+            if name in archived_names and name in self._projects:
+                outcome = await self.archive_project_thread(bot, name, self._projects[name].thread_id)
+                results[name] = f"archived in dashboard (thread {outcome})"
+                continue
+
             if name in self._projects and self._projects[name].thread_id:
                 # Already tracked — verify thread still exists
                 thread = guild.get_thread(self._projects[name].thread_id)
@@ -147,10 +191,16 @@ class ProjectManager:
         for name in list(self._projects.keys()):
             if name not in discovered:
                 project = self._projects.pop(name)
+                # Only close the thread if the workspace itself is reachable; an
+                # unmounted drive must not archive every project's thread.
+                if self.workspace.exists():
+                    outcome = await self.archive_project_thread(bot, name, project.thread_id)
+                else:
+                    outcome = "left open (workspace unreachable)"
                 if project.thread_id and project.thread_id in self._thread_to_project:
                     del self._thread_to_project[project.thread_id]
                 self._config = remove_project_from_config(self._config, name)
-                results[name] = "removed (directory missing)"
+                results[name] = f"removed (directory missing, thread {outcome})"
                 log.info("Removed project %s from tracking — directory not found", name)
 
         save_config(self._config)

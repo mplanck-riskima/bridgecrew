@@ -189,12 +189,13 @@ def get_project_default_feature(project_id: str) -> str | None:
     return None
 
 
-def get_projects() -> list[dict]:
-    """Fetch all projects from the dashboard."""
+def get_projects(include_archived: bool = False) -> list[dict]:
+    """Fetch projects from the dashboard (archived ones only if include_archived)."""
     if not _enabled():
         return []
     try:
-        resp = httpx.get(f"{_API_URL}/api/projects", headers=_headers(), timeout=5)
+        params = {"include_archived": "true"} if include_archived else None
+        resp = httpx.get(f"{_API_URL}/api/projects", headers=_headers(), params=params, timeout=5)
         if resp.status_code == 200:
             return resp.json()
         log.warning("get_projects: HTTP %s", resp.status_code)

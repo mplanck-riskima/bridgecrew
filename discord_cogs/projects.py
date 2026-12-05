@@ -138,17 +138,13 @@ class ProjectsCog(commands.Cog):
         _save(pm._config)
 
         # Archive the Discord thread so it's out of the way
-        thread_note = ""
-        if project.thread_id:
-            guild = interaction.guild
-            thread = guild.get_thread(project.thread_id) if guild else None
-            if thread and isinstance(thread, discord.Thread):
-                try:
-                    await thread.send(f"Project `{name}` has been archived. This thread is now closed.")
-                    await thread.edit(archived=True, locked=True)
-                    thread_note = " Thread archived and locked."
-                except discord.HTTPException:
-                    thread_note = " (Could not archive thread — do it manually.)"
+        outcome = await pm.archive_project_thread(self.bot, name, project.thread_id)
+        thread_note = {
+            "archived": " Thread archived and locked.",
+            "already archived": " Thread was already archived.",
+            "failed": " (Could not archive thread — do it manually.)",
+            "not found": " (Thread not found — do it manually.)",
+        }.get(outcome, "")
 
         await interaction.followup.send(f"Project `{name}` moved to `.archived/{name}` and removed from tracking.{thread_note}")
 

@@ -41,3 +41,15 @@ def test_delete_project(client):
 def test_get_nonexistent_project(client):
     resp = client.get("/api/projects/nonexistent")
     assert resp.status_code == 404
+
+
+def test_list_projects_hides_archived_unless_requested(client):
+    pid = client.post("/api/projects", json={"name": "old"}).json()["project_id"]
+    client.post("/api/projects", json={"name": "live"})
+    client.put(f"/api/projects/{pid}", json={"status": "archived"})
+
+    names = {p["name"] for p in client.get("/api/projects").json()}
+    assert names == {"live"}
+
+    names = {p["name"] for p in client.get("/api/projects?include_archived=true").json()}
+    assert names == {"live", "old"}
