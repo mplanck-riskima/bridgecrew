@@ -12,6 +12,8 @@ from core.state import (
     load_project_state,
     save_project_state,
 )
+from core.agents import load_agents, save_agent
+from models.agent import Agent
 from models.project import Project
 
 log = logging.getLogger(__name__)
@@ -28,6 +30,8 @@ class ProjectManager:
         self._thread_to_project: dict[int, str] = {
             p.thread_id: name for name, p in self._projects.items() if p.thread_id
         }
+        # Active agents: thread_id -> Agent
+        self._thread_to_agent: dict[int, Agent] = {}
 
     @property
     def projects(self) -> dict[str, Project]:
@@ -37,7 +41,57 @@ class ProjectManager:
         name = self._thread_to_project.get(thread_id)
         if name:
             return self._projects.get(name)
+        agent = self._thread_to_agent.get(thread_id)
+        if agent:
+            return self._projects.get(agent.project)
         return None
+
+    def get_agent_by_thread(self, thread_id: int) -> Agent | None:
+        return self._thread_to_agent.get(thread_id)
+
+    def register_agent(self, agent: Agent) -> None:
+        self._thread_to_agent[agent.thread_id] = agent
+
+    def close_agent_record(self, thread_id: int) -> None:
+        agent = self._thread_to_agent.pop(thread_id, None)
+        if agent is None:
+            return
+        agent.status = "closed"
+        save_agent(self.workspace / agent.project, agent)
+
+    def agents_for_project(self, name: str) -> list[Agent]:
+        return [a for a in self._thread_to_agent.values() if a.project == name]
+
+    def load_agents_from_disk(self) -> list[Agent]:
+        """Register active agents from disk; close those whose cwd is gone."""
+        loaded: list[Agent] = []
+        for name in list(self._projects):
+            project_dir = self.workspace / name
+            for agent in load_agents(project_dir):
+                if agent.status != "active":
+                    continue
+                if not Path(agent.cwd).exists():
+                    agent.status = "closed"
+                    save_agent(project_dir, agent)
+                    continue
+                self.register_agent(agent)
+                loaded.append(agent)
+        return loaded
+
+    async def _close_agents_with_missing_threads(self, bot: discord.Client) -> None:
+        for agent in list(self._thread_to_agent.values()):
+            thread = bot.get_channel(agent.thread_id)
+            if thread is None:
+                try:
+                    thread = await bot.fetch_channel(agent.thread_id)
+                except discord.NotFound:
+                    thread = None
+                except discord.HTTPException as e:
+                    log.warning("Failed to fetch agent thread %s: %s", agent.thread_id, e)
+                    continue
+            if thread is None:
+                log.info("Agent thread %s missing; closing agent %s", agent.thread_id, agent.name)
+                self.close_agent_record(agent.thread_id)
 
     async def archive_project_thread(self, bot: discord.Client, project_name: str, thread_id: int | None) -> str:
         """Post a closing note, then archive and lock a project's thread.
@@ -202,6 +256,9 @@ class ProjectManager:
                 self._config = remove_project_from_config(self._config, name)
                 results[name] = f"removed (directory missing, thread {outcome})"
                 log.info("Removed project %s from tracking — directory not found", name)
+
+        self.load_agents_from_disk()
+        await self._close_agents_with_missing_threads(bot)
 
         save_config(self._config)
         return results
