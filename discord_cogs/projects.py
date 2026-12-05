@@ -1,3 +1,4 @@
+import shutil
 from pathlib import Path
 
 import discord
@@ -102,6 +103,65 @@ class ProjectsCog(commands.Cog):
             )
         else:
             await interaction.followup.send(f"Project `{name}` created ({status}), but thread creation may have failed. Try `/sync-projects`.")
+
+
+    @app_commands.command(name="archive-project", description="Move a project to .archived and remove it from the bot")
+    @captains_only()
+    @app_commands.describe(name="Name of the project to archive")
+    async def archive_project(self, interaction: discord.Interaction, name: str) -> None:
+        await interaction.response.defer()
+        pm = self.bot.project_manager
+
+        project = pm.projects.get(name)
+        if not project:
+            await interaction.followup.send(f"Project `{name}` not found. Run `/projects` to see available projects.")
+            return
+
+        project_dir = pm.get_project_dir(project)
+        if not project_dir.exists():
+            await interaction.followup.send(f"Directory for `{name}` doesn't exist — removing from tracking only.")
+        else:
+            archive_root = pm.workspace / ".archived"
+            archive_root.mkdir(exist_ok=True)
+            dest = archive_root / name
+            if dest.exists():
+                await interaction.followup.send(f"`.archived/{name}` already exists. Rename or remove it first.")
+                return
+            shutil.move(str(project_dir), str(dest))
+
+        # Remove from in-memory tracking and config
+        from core.state import remove_project as _remove, save_config as _save
+        pm._projects.pop(name, None)
+        if project.thread_id and project.thread_id in pm._thread_to_project:
+            del pm._thread_to_project[project.thread_id]
+        _remove(pm._config, name)
+        _save(pm._config)
+
+        # Archive the Discord thread so it's out of the way
+        thread_note = ""
+        if project.thread_id:
+            guild = interaction.guild
+            thread = guild.get_thread(project.thread_id) if guild else None
+            if thread and isinstance(thread, discord.Thread):
+                try:
+                    await thread.send(f"Project `{name}` has been archived. This thread is now closed.")
+                    await thread.edit(archived=True, locked=True)
+                    thread_note = " Thread archived and locked."
+                except discord.HTTPException:
+                    thread_note = " (Could not archive thread — do it manually.)"
+
+        await interaction.followup.send(f"Project `{name}` moved to `.archived/{name}` and removed from tracking.{thread_note}")
+
+    @archive_project.autocomplete("name")
+    async def archive_project_name_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        pm = self.bot.project_manager
+        return [
+            app_commands.Choice(name=n, value=n)
+            for n in sorted(pm.projects.keys())
+            if current.lower() in n.lower()
+        ][:25]
 
 
 async def setup(bot: commands.Bot) -> None:

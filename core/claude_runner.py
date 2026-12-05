@@ -274,7 +274,7 @@ class ClaudeRunner:
             self._cancelled.discard(thread_id)
             self._active.pop(thread_id, None)
             # Clean up per-session prompt file if one was written
-            if persona_content or workspace_context:
+            if persona_content or workspace_context or is_scheduled:
                 cleanup_session_prompt(thread_id)
             if was_cancelled:
                 yield StreamEvent(type="cancelled")

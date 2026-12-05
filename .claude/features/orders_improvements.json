@@ -1,7 +1,7 @@
 {
   "name": "orders-improvements",
-  "status": "completed",
-  "session_id": "5a204421-4e42-43c5-8222-d661e1fdb425",
+  "status": "active",
+  "session_id": "discord-1489010595083714570",
   "description": "",
   "sessions": [
     {
@@ -16,11 +16,17 @@
       "session_start": "2026-10-03T21:53:47.068369+00:00",
       "source": "cli",
       "status": "completed"
+    },
+    {
+      "session_id": "discord-1489010595083714570",
+      "session_start": "2026-12-05T03:49:06.967137+00:00",
+      "source": "cli",
+      "status": "active"
     }
   ],
   "milestones": [],
   "started_at": "2026-05-20T22:43:52.420411+00:00",
-  "completed_at": "2026-10-03T21:53:50.840916+00:00",
+  "completed_at": null,
   "total_cost_usd": 0.7387430500000001,
   "total_input_tokens": 47610,
   "total_output_tokens": 7793,

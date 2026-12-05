@@ -19,6 +19,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from core.claude_runner import ClaudeRunner
+from core.system_prompt import ensure_orders_mcp_registered
 from core.health_server import start_health_server, stop_health_server
 from core.project_manager import ProjectManager
 from core.voice_notifier import VoiceNotifier
@@ -78,6 +79,7 @@ class ClaudeBot(commands.Bot):
         self._on_worker_done: list = []
 
     async def setup_hook(self) -> None:
+        ensure_orders_mcp_registered()
         await self.load_extension("discord_cogs.projects")
         await self.load_extension("discord_cogs.features")
         await self.load_extension("discord_cogs.claude_prompt")

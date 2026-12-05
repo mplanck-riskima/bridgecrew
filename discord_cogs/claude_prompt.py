@@ -285,7 +285,7 @@ class QueueListView(discord.ui.View):
         limit = 12 if cog is not None else 25
         for i, item in enumerate(items[:limit]):
             self.add_item(self._make_remove_button(i, item))
-            if cog is not None:
+            if cog is not None and not isinstance(item, QueuedFeatureOp):
                 self.add_item(self._make_preempt_button(i, item))
 
     def _make_remove_button(self, index: int, item: QueuedPrompt):
@@ -326,7 +326,10 @@ class QueueListView(discord.ui.View):
     def _render(self) -> str:
         lines = ["**Queued prompts:**"]
         for i, item in enumerate(self.items):
-            preview = item.prompt[:80] + ("..." if len(item.prompt) > 80 else "")
+            if isinstance(item, QueuedFeatureOp):
+                preview = f"[{item.op_type.replace('_', '-')}]"
+            else:
+                preview = item.prompt[:80] + ("..." if len(item.prompt) > 80 else "")
             if item.cancelled:
                 lines.append(f"~~{i + 1}. `{preview}`~~")
             else:
@@ -1739,6 +1742,10 @@ class ClaudePromptCog(commands.Cog):
         if scheduled_persona_id:
             persona_content, persona_name = _get_prompt_by_id(scheduled_persona_id)
             persona_id = scheduled_persona_id
+            if persona_content:
+                log.info("Scheduled order: loaded persona '%s' (id %s, %d chars)", persona_name, scheduled_persona_id[:8], len(persona_content))
+            else:
+                log.warning("Scheduled order: persona id %s returned empty content — no persona will be applied", scheduled_persona_id[:8])
         else:
             persona_content, persona_name, persona_id = _get_prompt(bridgecrew_project_id) if bridgecrew_project_id else ("", "", "")
 

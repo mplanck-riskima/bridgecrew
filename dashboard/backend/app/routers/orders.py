@@ -121,11 +121,15 @@ async def _run_task(task: dict) -> tuple[str, str]:
     mention = f"<@{bot_id}> " if bot_id else ""
     if task.get("prompt_template_id"):
         tmpl = prompt_templates_col().find_one({"_id": ObjectId(task["prompt_template_id"])}, {"name": 1})
+        if tmpl is None:
+            log.warning("Order '%s': prompt_template_id %s not found in DB — no persona will be sent", task.get("name"), task["prompt_template_id"])
         persona_name = (tmpl.get("name") or "").strip() if tmpl else ""
         persona_suffix = f"|{persona_name}" if persona_name else ""
         persona_marker = f"\n[persona:{task['prompt_template_id']}{persona_suffix}]"
         persona_label_marker = f"\n[persona-label:{persona_name}]" if persona_name else ""
+        log.info("Order '%s': dispatching with persona '%s'", task.get("name"), persona_name or "(name unknown)")
     else:
+        log.info("Order '%s': no prompt_template_id set — dispatching without persona", task.get("name"))
         persona_marker = ""
         persona_label_marker = ""
     project_marker = f"\n[scheduled-project:{task['project_id']}]" if task.get("project_id") else ""

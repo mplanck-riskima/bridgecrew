@@ -7,11 +7,17 @@ All instructional text lives here. Three cache files are written to .claude-bot/
   - append_system_prompt.md — combined file passed to --append-system-prompt-file; rebuilt on change
 
 Call ensure_caches() at startup to guarantee all files exist.
+Call ensure_orders_mcp_registered() at startup to self-register the orders MCP server.
 Call get_system_prompt_file() to get the path for --append-system-prompt-file.
 Call write_persona() to swap the persona (scotty on/off).
 """
 
+import json
+import logging
+import sys
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 _BOT_DIR = Path(__file__).resolve().parent.parent
 _CACHE_DIR = _BOT_DIR / ".claude-bot"
@@ -88,6 +94,24 @@ _SAFETY_RULES = (
     "do it and suggest a safe alternative."
 )
 
+_ORDERS = (
+    "## Scheduled Orders\n\n"
+    "Orders are cron-scheduled prompts dispatched automatically to Claude via Discord. "
+    "Use these MCP tools to create and manage them:\n"
+    "- `list_projects()` — get valid project IDs and their discord_channel_id values\n"
+    "- `list_personas()` — get available prompt template IDs\n"
+    "- `list_orders()` — see all existing orders\n"
+    "- `create_order(name, prompt, cron_expr, project_id, discord_channel_id, feature_name)` — schedule a new order. "
+    "`cron_expr` is a standard 5-field cron expression (minute hour day month weekday). "
+    "Call `list_projects()` first to get valid `project_id` values.\n"
+    "- `delete_order(order_id)` — permanently delete an order\n\n"
+    "Self-expiry: when an order runs, its ID is appended to the prompt as "
+    "'Order ID (for self-cancellation): <id>'. "
+    "You can include instructions in the order's prompt telling Claude to call "
+    "`delete_order(order_id='<id>')` after the task completes or when a condition is met — "
+    "this lets orders cancel themselves automatically."
+)
+
 _DISCORD_FORMATTING = (
     "Your responses are displayed in Discord, which has limited markdown support. "
     "Discord does NOT render markdown tables (pipes and dashes).\n\n"
@@ -103,7 +127,7 @@ _DISCORD_FORMATTING = (
     "consider summarizing or offering to send the full data as a file."
 )
 
-STATIC_SYSTEM_PROMPT = "\n\n".join([_FILE_SENDING, _ASK_USER, _SAFETY_RULES, _DISCORD_FORMATTING])
+STATIC_SYSTEM_PROMPT = "\n\n".join([_FILE_SENDING, _ASK_USER, _SAFETY_RULES, _DISCORD_FORMATTING, _ORDERS])
 
 # Replaces _ASK_USER when running as a scheduled order
 SCHEDULED_ORDER_INSTRUCTIONS = (
@@ -120,7 +144,7 @@ SCHEDULED_ORDER_INSTRUCTIONS = (
 )
 
 STATIC_SYSTEM_PROMPT_SCHEDULED = "\n\n".join([
-    _FILE_SENDING, SCHEDULED_ORDER_INSTRUCTIONS, _SAFETY_RULES, _DISCORD_FORMATTING
+    _FILE_SENDING, SCHEDULED_ORDER_INSTRUCTIONS, _SAFETY_RULES, _DISCORD_FORMATTING, _ORDERS
 ])
 
 # ---------------------------------------------------------------------------
@@ -148,6 +172,52 @@ def ensure_caches() -> None:
     if not PERSONA_PATH.exists():
         PERSONA_PATH.write_text(NO_PERSONA, encoding="utf-8")
     _rebuild_combined()
+
+
+def ensure_orders_mcp_registered() -> None:
+    """Ensure orders-mcp is registered in ~/.claude/.mcp.json.
+
+    Runs at bot startup. If the entry is missing it is added automatically
+    so the orders MCP tools are available in every Claude session on this
+    machine — not just in the bridgecrew project directory.
+    """
+    mcp_config = Path.home() / ".claude" / ".mcp.json"
+    bot_dir = _BOT_DIR.resolve()
+
+    # Compute platform-appropriate python path inside the venv
+    if sys.platform == "win32":
+        python_exe = str(bot_dir / "venv" / "Scripts" / "python.exe")
+    else:
+        python_exe = str(bot_dir / "venv" / "bin" / "python")
+
+    server_script = str(bot_dir / "orders_mcp_server.py")
+
+    desired_entry = {
+        "type": "stdio",
+        "command": python_exe,
+        "args": [server_script],
+    }
+
+    # Load existing config (or start fresh)
+    try:
+        config = json.loads(mcp_config.read_text(encoding="utf-8")) if mcp_config.exists() else {}
+    except Exception as exc:
+        log.warning("Could not read %s: %s — will attempt to repair", mcp_config, exc)
+        config = {}
+
+    servers: dict = config.setdefault("mcpServers", {})
+
+    if servers.get("orders-mcp") == desired_entry:
+        log.debug("orders-mcp already registered in %s", mcp_config)
+        return
+
+    servers["orders-mcp"] = desired_entry
+    try:
+        mcp_config.parent.mkdir(parents=True, exist_ok=True)
+        mcp_config.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        log.info("Registered orders-mcp in %s", mcp_config)
+    except Exception as exc:
+        log.warning("Could not write orders-mcp registration to %s: %s", mcp_config, exc)
 
 
 def get_system_prompt_file() -> Path:

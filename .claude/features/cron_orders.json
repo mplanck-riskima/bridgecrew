@@ -1,0 +1,28 @@
+{
+  "name": "cron-orders",
+  "status": "suspended",
+  "session_id": "c8fa2bf5-924e-4704-a344-fb8e6f9d367e",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "c8fa2bf5-924e-4704-a344-fb8e6f9d367e",
+      "session_start": "2026-11-22T02:38:47.125776+00:00",
+      "source": "rest",
+      "status": "completed"
+    },
+    {
+      "session_id": "c8fa2bf5-924e-4704-a344-fb8e6f9d367e",
+      "session_start": "2026-11-22T04:43:35.619483+00:00",
+      "source": "rest",
+      "status": "suspended"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-11-22T02:38:47.125776+00:00",
+  "completed_at": null,
+  "total_cost_usd": 1.5300734999999999,
+  "total_input_tokens": 611591,
+  "total_output_tokens": 135221,
+  "prompt_count": 6,
+  "suspended_at": "2026-11-26T05:49:20.632360+00:00"
+}
