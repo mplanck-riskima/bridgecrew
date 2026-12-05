@@ -1215,6 +1215,12 @@ class FeaturesCog(commands.Cog):
             return
 
         issues = _scan_and_autofix_project(project_dir)
+        # Agents legitimately run their features concurrently: never count (or offer to
+        # suspend) a feature held by an active agent. No-op for projects without agents.
+        _agent_held = await agent_held_features(project_dir)
+        if _agent_held:
+            issues["multiple_active"] = [
+                f for f in issues["multiple_active"] if f.get("name") not in _agent_held]
 
         auto_fixed_block = ""
         if issues["auto_fixed"]:

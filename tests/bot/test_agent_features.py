@@ -692,3 +692,41 @@ async def test_project_prompt_feature_lookup_excludes_agent_features(env):
     call = env.mcp.get_session_feature.await_args
     assert call.args == (env.project_dir, "s-parent")
     assert "feat-a" in call.kwargs["exclude_from_fallback"]
+
+
+# ── I3: /repair-project doesn't treat agents' concurrent features as corruption ─
+
+async def test_repair_project_ignores_agent_held_active_features(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    _make_agent(env, AGENT_A, "a")
+    _make_agent(env, AGENT_B, "b")
+    for name in ("feat-p", "feat-a", "feat-b"):
+        _write_feature(env.project_dir, name)
+    inter = _interaction(env.project.thread_id)
+
+    await env.features_cog.repair_project.callback(env.features_cog, inter)
+
+    text = _sent_text(inter.response.send_message)
+    assert "No issues found" in text
+    for name in ("feat-p", "feat-a", "feat-b"):
+        assert json.loads((env.project_dir / ".claude" / "features" /
+                           f"{name.replace('-', '_')}.json").read_text())["status"] == "active"
+
+
+async def test_repair_project_still_flags_strays_but_never_offers_agent_features(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    _make_agent(env, AGENT_A, "a")
+    for name in ("feat-p", "feat-a", "feat-x"):
+        _write_feature(env.project_dir, name)
+    inter = _interaction(env.project.thread_id)
+
+    await env.features_cog.repair_project.callback(env.features_cog, inter)
+
+    call = inter.response.send_message.await_args
+    text = call.args[0]
+    assert "feat-p" in text and "feat-x" in text and "feat-a" not in text
+    view = call.kwargs["view"]
+    options = [o.value for item in view.children for o in getattr(item, "options", [])]
+    assert "feat-a" not in options
