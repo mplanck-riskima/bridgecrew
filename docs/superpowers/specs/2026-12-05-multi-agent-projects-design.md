@@ -1,7 +1,7 @@
 # Multi-Agent Projects Design
 
 **Date:** 2026-12-05
-**Status:** Draft, awaiting approval
+**Status:** Approved by user 2026-12-05
 **Feature:** `multi-agent-projects`
 
 ## Intent
@@ -105,6 +105,33 @@ Add `_thread_to_agent`, loaded at startup from the agent files.
 a new `get_agent_by_thread` returns the agent. `on_message` and slash commands
 use the agent when present: working directory comes from `agent.cwd`; feature
 operations still pass the main `project_dir` to feature-mcp.
+
+### Shared-state safety (required)
+
+All load/modify/save of the shared project `state.json` goes through one new
+helper, `update_project_state(project_dir, fn)`, which holds a per-project lock
+and performs load, change and save with no `await` in between. Existing call
+sites that load, `await`, then save (feature gate, `_feature_init_impl`, cost
+updates, reset-context) are converted to it first, as a behavior-neutral step
+with tests, before any agent code is added. Agent files are written only by that
+agent's worker and use the same helper keyed by agent id.
+
+Agent costs roll up into project and feature totals through this helper.
+
+Key scoping (keys found in `state.json` today):
+
+| Key | Scope |
+|---|---|
+| `active_feature_name` | agent (project key stays for the parent thread) |
+| `default_session_id` | agent (project key stays for the parent thread) |
+| `pending_feature_op` | agent (project key stays for the parent thread) |
+| `preferred_model` / `model` | agent, copied from project at spawn |
+| cost / usage counters, `history` | agent, rolled into project via the helper |
+| `bridgecrew_project_id`, `persona_name`, `discord_channel_registered` | project only; agents read it |
+
+Starting a new feature inside an agent thread changes that agent's feature
+binding and must pass the same "refuse if another live session holds it" check
+as `/spawn-agent`.
 
 ### `/spawn-agent`
 
