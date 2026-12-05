@@ -66,6 +66,24 @@ def _sent(mock) -> str:
     return "\n".join(str(a) for call in mock.await_args_list for a in call.args)
 
 
+@pytest.fixture(autouse=True)
+def fake_mcp(monkeypatch):
+    """Never talk to a real feature-mcp server from these tests."""
+    import core.mcp_client as mcp_client
+    m = SimpleNamespace(abandon_feature_sessions=AsyncMock(return_value=1),
+                        get_features=AsyncMock(return_value=[]))
+    monkeypatch.setattr(mcp_client, "abandon_feature_sessions", m.abandon_feature_sessions)
+    monkeypatch.setattr(mcp_client, "get_features", m.get_features)
+    return m
+
+
+def _write_feature(project_dir, name, status):
+    import json
+    d = project_dir / ".claude" / "features"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{name}.json").write_text(json.dumps({"name": name, "status": status, "sessions": []}))
+
+
 @pytest.fixture
 def env(fake_bot):
     bot, project, tmp_path = fake_bot
@@ -311,3 +329,45 @@ def test_close_agent_record_does_not_recreate_vanished_project_dir(real_pm, tmp_
     real_pm.close_agent_record(11)
     assert not (tmp_path / "gone").exists()
     assert agent.status == "closed"
+
+
+# ── I2: closing releases the agent's feature-mcp session lock ────────────────
+
+async def test_close_abandons_sessions_of_uncompleted_feature(env, fake_mcp):
+    agent = _register(env)
+    _write_feature(env.project_dir, "worker", "active")
+
+    assert await env.cog.close_agent(agent) == "closed"
+
+    fake_mcp.abandon_feature_sessions.assert_awaited_once_with(env.project_dir, "worker")
+    note = _sent(env.thread.send)
+    assert "`worker`" in note and "not completed" in note
+    assert '"status": "active"' in (env.project_dir / ".claude" / "features" / "worker.json").read_text()
+
+
+async def test_close_after_feature_completed_does_not_abandon(env, fake_mcp):
+    agent = _register(env)
+    _write_feature(env.project_dir, "worker", "completed")
+
+    assert await env.cog.close_agent(agent) == "closed"
+
+    fake_mcp.abandon_feature_sessions.assert_not_awaited()
+    assert "not completed" not in _sent(env.thread.send)
+
+
+async def test_close_kept_dirty_does_not_abandon(env, fake_mcp):
+    agent = _register(env, worktree_agent=True)
+    _write_feature(env.project_dir, "worker", "active")
+    (Path(agent.worktree) / "new.txt").write_text("uncommitted")
+
+    assert await env.cog.close_agent(agent) == "kept-dirty"
+    fake_mcp.abandon_feature_sessions.assert_not_awaited()
+
+
+async def test_close_reports_failed_lock_release(env, fake_mcp):
+    agent = _register(env)
+    _write_feature(env.project_dir, "worker", "active")
+    fake_mcp.abandon_feature_sessions.return_value = None
+
+    assert await env.cog.close_agent(agent) == "closed"
+    assert "/abandon-feature-sessions" in _sent(env.thread.send)

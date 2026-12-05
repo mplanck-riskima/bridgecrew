@@ -8,7 +8,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core.agents import agent_feature_refusal, delete_agent_file, sanitize_agent_name, save_agent
+from core.agents import (
+    agent_feature_refusal, delete_agent_file, holder_of_feature, sanitize_agent_name, save_agent,
+)
 from core.state import load_project_state, update_project_state
 from core.worktree import (
     WorktreeError,
@@ -356,6 +358,34 @@ class AgentCog(commands.Cog):
         except discord.HTTPException as e:
             log.warning("Failed to post in agent thread %s: %s", getattr(thread, "id", "?"), e)
 
+    @staticmethod
+    async def _release_feature_lock(agent: Agent, project_dir: Path) -> str | None:
+        """After closing: abandon the agent's feature-mcp sessions on its (uncompleted) feature.
+
+        Without this the feature stays locked by the closed agent's dead session. Skipped
+        when the feature is completed or unknown, or now held by another bot scope.
+        Returns a line for the close message, or None.
+        """
+        name = agent.feature_name
+        if not name:
+            return None
+        feat = next((f for f in _list_feature_dicts(project_dir) if f.get("name") == name), None)
+        if feat is None or feat.get("status") == "completed":
+            return None
+        try:
+            if await holder_of_feature(project_dir, name, exclude_agent_id=agent.thread_id):
+                return None
+            from core import mcp_client
+            count = await mcp_client.abandon_feature_sessions(project_dir, name)
+        except Exception as e:  # never fail a close over this
+            log.warning("Releasing feature %s of agent %s failed: %s", name, agent.name, e)
+            count = None
+        if count is None:
+            return (f"Feature `{name}` was not completed; its session lock could not be released - "
+                    f"run `/abandon-feature-sessions` in the project thread before resuming it.")
+        return (f"Feature `{name}` was not completed (left {feat.get('status', 'as is')}); this agent's "
+                f"feature-mcp session lock was released so it can be resumed elsewhere.")
+
     async def close_agent(self, agent: Agent, *, project_archived: bool = False) -> str:
         """Close an agent: stop its work, remove its clean worktree, archive its thread.
 
@@ -364,7 +394,9 @@ class AgentCog(commands.Cog):
         active with its thread open and a note giving the worktree path and branch;
         re-running finishes the job. With project_archived (the project is being
         archived), the dirty worktree is still kept but the agent is closed anyway.
-        The agent's branch is always kept, and its feature is left alone.
+        The agent's branch is always kept. Its feature is never completed, but when it is
+        not completed the agent's feature-mcp session lock on it is released (abandoned),
+        so the feature can be resumed elsewhere.
         Idempotent and serialized per agent: a second (concurrent) call returns "closed".
         """
         lock = self._close_locks.setdefault(agent.thread_id, asyncio.Lock())
@@ -407,6 +439,7 @@ class AgentCog(commands.Cog):
             return "kept-dirty"
 
         pm.close_agent_record(agent.thread_id)
+        feature_note = await self._release_feature_lock(agent, pm.workspace / agent.project)
 
         lines = [f"**Agent `{agent.name}` closed.**"]
         if project_archived:
@@ -418,6 +451,8 @@ class AgentCog(commands.Cog):
             lines.append(f"The worktree `{agent.worktree}` was left in place because {kept_reason}.")
         elif agent.worktree:
             lines.append(f"Worktree `{agent.worktree}` removed.")
+        if feature_note:
+            lines.append(feature_note)
         lines.append("This thread is now archived.")
         await self._post(thread, "\n".join(lines))
 
