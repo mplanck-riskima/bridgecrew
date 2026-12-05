@@ -55,3 +55,60 @@ def test_project_thread_resolution_unchanged(pm):
     assert pm.get_project_by_thread(100).name == "proj"
     assert pm.get_project_by_thread(999) is None
     assert pm.get_agent_by_thread(100) is None
+
+
+# --- thread-gone handling -------------------------------------------------
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+
+
+def _http_exc(cls):
+    return cls(MagicMock(status=404 if cls is discord.NotFound else 500, reason="x"), "msg")
+
+
+def _stub_bot(fetch_exc):
+    bot = MagicMock()
+    bot.get_channel.return_value = None
+    bot.fetch_channel = AsyncMock(side_effect=fetch_exc)
+    return bot
+
+
+def test_thread_not_found_closes_agent(pm, tmp_path):
+    agent = make_agent(tmp_path)
+    save_agent(tmp_path / "proj", agent)
+    pm.register_agent(agent)
+    asyncio.run(pm._close_agents_with_missing_threads(_stub_bot(_http_exc(discord.NotFound))))
+    assert pm.get_agent_by_thread(200) is None
+    assert load_agents(tmp_path / "proj")[0].status == "closed"
+
+
+def test_thread_fetch_error_keeps_agent_active(pm, tmp_path):
+    agent = make_agent(tmp_path)
+    save_agent(tmp_path / "proj", agent)
+    pm.register_agent(agent)
+    asyncio.run(pm._close_agents_with_missing_threads(_stub_bot(_http_exc(discord.HTTPException))))
+    assert pm.get_agent_by_thread(200) is agent
+    assert load_agents(tmp_path / "proj")[0].status == "active"
+
+
+class _Thread(discord.Thread):
+    def __init__(self):
+        pass
+
+    archived = property(lambda self: False)
+
+
+def test_sync_projects_closes_agent_with_missing_thread(pm, tmp_path):
+    save_agent(tmp_path / "proj", make_agent(tmp_path))
+    bot = _stub_bot(_http_exc(discord.NotFound))
+    guild = bot.get_guild.return_value
+    guild.get_channel.return_value = MagicMock(spec=discord.TextChannel)
+    guild.get_thread.return_value = _Thread()
+    with patch("core.bridgecrew_client.get_projects", return_value=[]), \
+         patch("core.bridgecrew_client.create_project", return_value=None), \
+         patch("core.project_manager.save_config"):
+        asyncio.run(pm.sync_projects(bot))
+    assert pm.get_agent_by_thread(200) is None
+    assert load_agents(tmp_path / "proj")[0].status == "closed"
