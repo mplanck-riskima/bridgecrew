@@ -21,3 +21,7 @@ test-e2e-results.log
 thread_transcript.txt
 fetch_thread_history.py
 startup-boot.log
+
+# Git worktrees and SDD scratch
+.worktrees/
+.superpowers/
