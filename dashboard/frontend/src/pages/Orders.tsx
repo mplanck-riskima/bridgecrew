@@ -35,6 +35,14 @@ export default function Orders() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [expandedPrompts, setExpandedPrompts] = useState<Set<string>>(new Set());
+  const togglePrompt = (id: string) =>
+    setExpandedPrompts((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const [form, setForm] = useState({
     name: "",
     project_id: "",
@@ -324,7 +332,22 @@ export default function Orders() {
               {s.prompt && (
                 <div className="mt-3 text-xs font-mono">
                   <span className="text-lcars-muted tracking-widest">PROMPT</span>
-                  <div className="text-lcars-text mt-0.5 whitespace-pre-wrap line-clamp-3">{s.prompt}</div>
+                  <div
+                    className={`text-lcars-text mt-0.5 whitespace-pre-wrap ${
+                      expandedPrompts.has(s.id) ? "" : "line-clamp-3"
+                    }`}
+                  >
+                    {s.prompt}
+                  </div>
+                  {(s.prompt.length > 180 || s.prompt.split("\n").length > 3) && (
+                    <button
+                      type="button"
+                      onClick={() => togglePrompt(s.id)}
+                      className="mt-1 text-lcars-muted hover:text-lcars-text tracking-widest"
+                    >
+                      {expandedPrompts.has(s.id) ? "▲ COLLAPSE" : "▼ EXPAND"}
+                    </button>
+                  )}
                 </div>
               )}
               <div className="mt-2 text-xs font-mono text-lcars-muted">
