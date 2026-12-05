@@ -118,15 +118,21 @@ class ProjectsCog(commands.Cog):
             return
 
         project_dir = pm.get_project_dir(project)
+        archive_root = pm.workspace / ".archived"
+        dest = archive_root / name
+        if project_dir.exists() and dest.exists():
+            await interaction.followup.send(f"`.archived/{name}` already exists. Rename or remove it first.")
+            return
+
+        # Close the project's agents while the project folder (and its git repo, which
+        # their worktrees hang off) is still in place. archive_project_thread below would
+        # do it too, but only after the folder has moved.
+        agent_notes = await pm.close_project_agents(self.bot, name)
+
         if not project_dir.exists():
             await interaction.followup.send(f"Directory for `{name}` doesn't exist — removing from tracking only.")
         else:
-            archive_root = pm.workspace / ".archived"
             archive_root.mkdir(exist_ok=True)
-            dest = archive_root / name
-            if dest.exists():
-                await interaction.followup.send(f"`.archived/{name}` already exists. Rename or remove it first.")
-                return
             shutil.move(str(project_dir), str(dest))
 
         # Remove from in-memory tracking and config
@@ -146,7 +152,10 @@ class ProjectsCog(commands.Cog):
             "not found": " (Thread not found — do it manually.)",
         }.get(outcome, "")
 
-        await interaction.followup.send(f"Project `{name}` moved to `.archived/{name}` and removed from tracking.{thread_note}")
+        msg = f"Project `{name}` moved to `.archived/{name}` and removed from tracking.{thread_note}"
+        if agent_notes:
+            msg += "\n" + "\n".join(f"- {n}" for n in agent_notes)
+        await interaction.followup.send(msg)
 
     @archive_project.autocomplete("name")
     async def archive_project_name_autocomplete(

@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 
 import discord
@@ -61,7 +62,10 @@ class ProjectManager:
         if agent is None:
             return
         agent.status = "closed"
-        save_agent(self.workspace / agent.project, agent)
+        project_dir = self.workspace / agent.project
+        # A vanished project's folder must not be recreated just to record the closure.
+        if project_dir.is_dir():
+            save_agent(project_dir, agent)
 
     def agents_for_project(self, name: str) -> list[Agent]:
         return [a for a in self._thread_to_agent.values() if a.project == name]
@@ -97,12 +101,47 @@ class ProjectManager:
                 log.info("Agent thread %s missing; closing agent %s", agent.thread_id, agent.name)
                 self.close_agent_record(agent.thread_id)
 
+    async def close_project_agents(self, bot: discord.Client, project_name: str) -> list[str]:
+        """Close every active agent of a project (project archive cascade). Never raises.
+
+        Uses AgentCog.close_agent (looked up on bot.cogs, so this module imports no cogs)
+        with project_archived=True: a dirty worktree is left in place but the agent is
+        still closed. Without that cog only the records are closed. Returns one note per
+        agent whose worktree was kept (path + branch).
+        """
+        agents = [a for a in self.agents_for_project(project_name) if a.status == "active"]
+        if not agents:
+            return []
+        cogs = getattr(bot, "cogs", None)
+        # discord.py exposes bot.cogs as a read-only mapping proxy, not a dict.
+        agent_cog = cogs.get("AgentCog") if isinstance(cogs, Mapping) else None
+        close_agent = getattr(agent_cog, "close_agent", None)
+        notes: list[str] = []
+        for agent in agents:
+            outcome = None
+            if close_agent is not None:
+                try:
+                    outcome = await close_agent(agent, project_archived=True)
+                except Exception:
+                    log.exception("Closing agent %s of archived project %s failed", agent.name, project_name)
+            # Whatever happened above, the project is going away: the agent must not stay active.
+            self.close_agent_record(agent.thread_id)
+            if outcome == "kept-dirty" and agent.worktree:
+                notes.append(
+                    f"Agent `{agent.name}`: worktree kept at `{agent.worktree}` (branch `{agent.branch}`) "
+                    f"because it has uncommitted changes."
+                )
+        return notes
+
     async def archive_project_thread(self, bot: discord.Client, project_name: str, thread_id: int | None) -> str:
-        """Post a closing note, then archive and lock a project's thread.
+        """Close the project's agents, post a closing note, then archive and lock its thread.
 
         Never raises. Returns a short status: "archived", "already archived",
         "not found", "no thread", or "failed".
         """
+        agent_notes = await self.close_project_agents(bot, project_name)
+        for note in agent_notes:
+            log.info("Archiving %s: %s", project_name, note)
         if not thread_id:
             return "no thread"
         thread = bot.get_channel(thread_id)
@@ -120,7 +159,10 @@ class ProjectManager:
             return "already archived"
         try:
             if not thread.archived:
-                await thread.send(f"Project `{project_name}` has been archived. This thread is now closed.")
+                note = f"Project `{project_name}` has been archived. This thread is now closed."
+                if agent_notes:
+                    note += "\n" + "\n".join(f"- {n}" for n in agent_notes)
+                await thread.send(note)
             await thread.edit(archived=True, locked=True)
             return "archived"
         except discord.HTTPException as e:

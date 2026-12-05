@@ -1,4 +1,4 @@
-"""Agent threads: /spawn-agent (and, in Task 9, /close-agent)."""
+"""Agent threads: /spawn-agent and /close-agent."""
 import asyncio
 import logging
 from pathlib import Path
@@ -16,6 +16,7 @@ from core.worktree import (
     create_worktree,
     current_branch,
     delete_branch,
+    is_dirty,
     is_valid_base,
     remove_worktree,
 )
@@ -33,6 +34,8 @@ class AgentCog(commands.Cog):
         self.bot = bot
         # project name -> lock serializing spawns in that project (validate..register is atomic)
         self._spawn_locks: dict[str, asyncio.Lock] = {}
+        # agent thread id -> lock serializing closes (feature-complete hook vs /close-agent)
+        self._close_locks: dict[int, asyncio.Lock] = {}
 
     # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -41,7 +44,7 @@ class AgentCog(commands.Cog):
         try:
             await interaction.followup.send(text, ephemeral=True)
         except discord.HTTPException as e:
-            log.warning("Failed to reply to /spawn-agent: %s", e)
+            log.warning("Failed to reply to agent command: %s", e)
 
     def _resolve_project(self, channel):
         """(project, project_dir) for a project thread or one of its agent threads, else (None, None)."""
@@ -307,6 +310,149 @@ class AgentCog(commands.Cog):
         base_branch: str | None = None,
     ) -> None:
         await self.spawn(interaction, name, feature, worktree, base_branch)
+
+    # ── closing ────────────────────────────────────────────────────────────────
+
+    async def _stop_agent_work(self, thread_id: int) -> None:
+        """Cancel the agent's Claude process, cancel its queued items, stop its worker."""
+        try:
+            self.bot.claude_runner.cancel(thread_id)
+        except Exception as e:
+            log.warning("Cancelling Claude run for agent thread %s failed: %s", thread_id, e)
+        prompt_cog = self.bot.cogs.get("ClaudePromptCog")
+        if prompt_cog is None:
+            return
+        queue = getattr(prompt_cog, "_queues", {}).pop(thread_id, None)
+        while queue is not None and not queue.empty():  # same as /clear-work
+            try:
+                queue.get_nowait().cancelled = True
+            except asyncio.QueueEmpty:
+                break
+        getattr(prompt_cog, "_current_items", {}).pop(thread_id, None)
+        getattr(prompt_cog, "_system_run_labels", {}).pop(thread_id, None)
+        worker = getattr(prompt_cog, "_workers", {}).pop(thread_id, None)
+        # The feature-complete hook runs close_agent in its own task, but never cancel the
+        # task we are running in (it would abort this close half-way).
+        if worker is not None and not worker.done() and worker is not asyncio.current_task():
+            worker.cancel()
+            # Let it unwind (stream cleanup, process exit) before touching the worktree.
+            await asyncio.wait({worker}, timeout=10)
+
+    async def _agent_thread(self, thread_id: int):
+        thread = self.bot.get_channel(thread_id)
+        if thread is None:
+            try:
+                thread = await self.bot.fetch_channel(thread_id)
+            except discord.HTTPException as e:
+                log.warning("Could not fetch agent thread %s: %s", thread_id, e)
+        return thread
+
+    @staticmethod
+    async def _post(thread, text: str) -> None:
+        if thread is None:
+            return
+        try:
+            await thread.send(text)
+        except discord.HTTPException as e:
+            log.warning("Failed to post in agent thread %s: %s", getattr(thread, "id", "?"), e)
+
+    async def close_agent(self, agent: Agent, *, project_archived: bool = False) -> str:
+        """Close an agent: stop its work, remove its clean worktree, archive its thread.
+
+        Returns "closed", or "kept-dirty" when its worktree has uncommitted changes (or
+        could not be checked) and was left in place. Normally a kept-dirty agent stays
+        active with its thread open and a note giving the worktree path and branch;
+        re-running finishes the job. With project_archived (the project is being
+        archived), the dirty worktree is still kept but the agent is closed anyway.
+        The agent's branch is always kept, and its feature is left alone.
+        Idempotent and serialized per agent: a second (concurrent) call returns "closed".
+        """
+        lock = self._close_locks.setdefault(agent.thread_id, asyncio.Lock())
+        async with lock:
+            return await self._close_agent(agent, project_archived)
+
+    async def _close_agent(self, agent: Agent, project_archived: bool) -> str:
+        pm = self.bot.project_manager
+        current = pm.get_agent_by_thread(agent.thread_id)
+        if current is None or current.status != "active":
+            return "closed"  # already closed (e.g. by the other of /close-agent + feature-complete)
+        agent = current
+
+        await self._stop_agent_work(agent.thread_id)
+        thread = await self._agent_thread(agent.thread_id)
+
+        kept_reason: str | None = None
+        if agent.worktree:
+            wt = Path(agent.worktree)
+            project_dir = pm.workspace / agent.project
+            if wt.is_dir():
+                try:
+                    if await asyncio.to_thread(is_dirty, wt):
+                        kept_reason = "it has uncommitted changes"
+                    else:
+                        await asyncio.to_thread(remove_worktree, project_dir, wt)
+                except WorktreeError as e:
+                    # remove_worktree re-checks dirtiness; any git failure keeps the folder.
+                    log.warning("Keeping worktree %s of agent %s: %s", wt, agent.name, e)
+                    kept_reason = f"it could not be checked or removed ({e})"
+
+        if kept_reason and not project_archived:
+            await self._post(
+                thread,
+                f"**Agent `{agent.name}` was not closed:** its worktree `{agent.worktree}` "
+                f"(branch `{agent.branch}`) was kept because {kept_reason}.\n"
+                f"Commit or discard the changes there, then run `/close-agent` again to finish. "
+                f"This thread stays open until then.",
+            )
+            return "kept-dirty"
+
+        pm.close_agent_record(agent.thread_id)
+
+        lines = [f"**Agent `{agent.name}` closed.**"]
+        if project_archived:
+            lines[0] = f"**Agent `{agent.name}` closed** because project `{agent.project}` was archived."
+        if agent.branch:
+            lines.append(f"Its work is on branch `{agent.branch}` (kept). The bot never merges - "
+                         f"merge `{agent.branch}` yourself when ready.")
+        if kept_reason:
+            lines.append(f"The worktree `{agent.worktree}` was left in place because {kept_reason}.")
+        elif agent.worktree:
+            lines.append(f"Worktree `{agent.worktree}` removed.")
+        lines.append("This thread is now archived.")
+        await self._post(thread, "\n".join(lines))
+
+        if thread is not None and not (getattr(thread, "archived", False) and getattr(thread, "locked", False)):
+            try:
+                await thread.edit(archived=True, locked=True)
+            except discord.HTTPException as e:
+                log.warning("Failed to archive agent thread %s: %s", agent.thread_id, e)
+        return "kept-dirty" if kept_reason else "closed"
+
+    @app_commands.command(name="close-agent", description="Close this agent: stop it, clean up its worktree, archive the thread")
+    @captains_only()
+    async def close_agent_cmd(self, interaction: discord.Interaction) -> None:
+        channel = interaction.channel
+        agent = (self.bot.project_manager.get_agent_by_thread(channel.id)
+                 if isinstance(channel, discord.Thread) else None)
+        if agent is None or agent.status != "active":
+            await interaction.response.send_message(
+                "Use `/close-agent` inside an active agent thread.", ephemeral=True)
+            return
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.HTTPException as e:
+            log.warning("Failed to defer /close-agent: %s", e)
+        try:
+            result = await self.close_agent(agent)
+        except Exception as e:
+            log.exception("/close-agent %s failed", agent.name)
+            await self._reply(interaction, f"Failed to close agent `{agent.name}`: {e}")
+            return
+        if result == "kept-dirty":
+            await self._reply(interaction, f"Agent `{agent.name}` kept open: its worktree has uncommitted "
+                                           f"changes (see the note in this thread).")
+        else:
+            await self._reply(interaction, f"Agent `{agent.name}` closed.")
 
     @spawn_agent.autocomplete("feature")
     async def spawn_agent_feature_autocomplete(
