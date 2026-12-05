@@ -36,13 +36,23 @@ async def get_features(project_dir: Path) -> list[dict]:
             return []
 
 
-async def get_session_feature(project_dir: Path, session_id: str) -> dict | None:
+async def get_session_feature(
+    project_dir: Path,
+    session_id: str,
+    *,
+    fallback: bool = True,
+    exclude_from_fallback=(),
+) -> dict | None:
     """Return the active feature for this session, or None.
 
     First tries to match by session_id; falls back to any feature with
     status == "active" only when the session_id is completely unknown to the
     MCP server (e.g. bot restart assigned a new session ID). If the session
     is known but completed, the feature was properly closed — no fallback.
+
+    fallback=False disables that "any active feature" fallback (agent scope);
+    exclude_from_fallback: feature names the fallback must never pick (e.g. the
+    features held by a project's agents, for project-thread lookups).
     """
     features = await get_features(project_dir)
     # 1. Exact session match (active session)
@@ -58,8 +68,10 @@ async def get_session_feature(project_dir: Path, session_id: str) -> dict | None
                 return None
     # 3. Session is completely unknown (bot restart / new session ID) —
     #    fall back to any feature that is still marked active.
+    if not fallback:
+        return None
     for feat in features:
-        if feat.get("status") == "active":
+        if feat.get("status") == "active" and feat.get("name") not in exclude_from_fallback:
             return feat
     return None
 

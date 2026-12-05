@@ -138,6 +138,28 @@ async def feature_holders(
     return holders
 
 
+async def agent_held_features(project_dir: Path) -> set[str]:
+    """Names of the features held by the project's active agents (see feature_holders).
+
+    Project-thread "any active feature" fallbacks must skip these. Empty (and no
+    feature-mcp call) when the project has no active agents.
+    """
+    if not any(a.status == "active" for a in load_agents(project_dir)):
+        return set()
+    return {name for name, who in (await feature_holders(project_dir)).items()
+            if who != PROJECT_THREAD_LABEL}
+
+
+async def session_feature_kwargs(project_dir: Path, agent_id: int | None) -> dict:
+    """Extra kwargs for mcp_client.get_session_feature by scope: agents never use the
+    "any active feature" fallback; the project thread's fallback skips agents' features.
+    {} for plain projects (call unchanged)."""
+    if agent_id is not None:
+        return {"fallback": False}
+    held = await agent_held_features(project_dir)
+    return {"exclude_from_fallback": held} if held else {}
+
+
 async def holder_of_feature(
     project_dir: Path,
     feature_name: str,

@@ -173,3 +173,22 @@ async def test_clear_work_and_list_queue_are_thread_keyed(env):
     inter2 = _interaction(AGENT_A)
     await pc.list_queue.callback(pc, inter2)
     assert "Nothing queued" in inter2.response.send_message.call_args.args[0]
+
+
+async def test_status_in_project_thread_does_not_show_an_agents_feature(env, monkeypatch):
+    import json
+    import core.mcp_client as mcp_client
+    monkeypatch.setattr(mcp_client, "get_features", AsyncMock(return_value=[]))
+    _make_agent(env, AGENT_A, "a")
+    fdir = env.project_dir / ".claude" / "features"
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "feat_a.json").write_text(json.dumps({
+        "name": "feat-a", "status": "active",
+        "sessions": [{"session_id": "s-agent", "status": "active"}]}), encoding="utf-8")
+    inter = _interaction(env.project.thread_id)
+
+    await env.cog.status.callback(env.cog, inter)
+
+    text = _sent(inter)
+    assert "feat-a" not in text
+    assert "No active feature" in text

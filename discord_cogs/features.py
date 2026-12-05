@@ -5,7 +5,10 @@ from discord import app_commands
 from discord.ext import commands
 from pathlib import Path
 
-from core.agents import agent_feature_refusal, feature_holders, keep_sessions_kwargs, load_agents
+from core.agents import (
+    agent_feature_refusal, agent_held_features, feature_holders, keep_sessions_kwargs,
+    load_agents, session_feature_kwargs,
+)
 from core.bridgecrew_client import report_feature_completed, report_feature_started
 from core.state import load_project_state, update_project_state
 from discord_cogs import captains_only
@@ -1037,7 +1040,9 @@ class FeaturesCog(commands.Cog):
             feature_name = name
         else:
             from core.mcp_client import get_session_feature as _get_sf
-            feat_dict = await _get_sf(project_dir, session_id)
+            feat_dict = await _get_sf(
+                project_dir, session_id,
+                **await session_feature_kwargs(project_dir, agent.thread_id if agent is not None else None))
             if not feat_dict:
                 await interaction.response.send_message(
                     "No active feature found for this session. Use `/start-feature` or `/resume-feature` first.",

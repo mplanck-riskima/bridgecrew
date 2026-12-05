@@ -57,7 +57,7 @@ def env(fake_bot, monkeypatch):
         raise RuntimeError("no usage in tests")
     monkeypatch.setattr(usage_tracker, "get_usage_summary", _no_usage)
 
-    get_sf = AsyncMock(side_effect=lambda pdir, sid: {"name": "feat-a", "session_id": sid})
+    get_sf = AsyncMock(side_effect=lambda pdir, sid, **kw: {"name": "feat-a", "session_id": sid})
     monkeypatch.setattr(mcp_client, "get_session_feature", get_sf)
     monkeypatch.setattr(mcp_client, "get_features", AsyncMock(return_value=[]))
     monkeypatch.setattr(mcp_client, "start_feature_session", AsyncMock())
@@ -132,7 +132,8 @@ async def test_agent_prompt_runs_in_agent_cwd(env):
     assert call["thread_id"] == AGENT_A
     assert call["session_id"] == "s-old"
     # Feature lookup uses the MAIN project dir with the agent's session id
-    get_sf.assert_awaited_with(project_dir, "s-old")
+    # (agent scope never uses the "any active feature" fallback)
+    get_sf.assert_awaited_with(project_dir, "s-old", fallback=False)
     # System context tells Claude the main project_dir for feature_* calls
     assert f"project_dir='{project_dir}'" in call["workspace_context"]
 

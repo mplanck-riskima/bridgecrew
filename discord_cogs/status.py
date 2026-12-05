@@ -97,13 +97,15 @@ class StatusCog(commands.Cog):
                             break
                     except Exception:
                         pass
-            # Fallback: any active feature
+            # Fallback: any active feature (never one held by an agent)
             if agent is None and feature is None and _features_dir.exists():
                 from models.feature import Feature as _Feature
+                from core.agents import agent_held_features as _ahf
+                _agent_held = await _ahf(project_dir)
                 for _fp in sorted(_features_dir.glob("*.json")):
                     try:
                         _fd = _json.loads(_fp.read_text(encoding="utf-8"))
-                        if _fd.get("status") == "active":
+                        if _fd.get("status") == "active" and _fd.get("name") not in _agent_held:
                             feature = _Feature.from_dict(_fd["name"], _fd)
                             break
                     except Exception:
@@ -338,9 +340,16 @@ class StatusCog(commands.Cog):
             # Only the agent's own binding - never the session/active-feature fallbacks below,
             # which would pick up the project thread's feature
             _active_feat_name = state.get("active_feature_name") or agent.feature_name or None
-        elif old_session_id:
+        else:
+            # Project thread: the "any active feature" fallbacks below must never pick a
+            # feature held by an agent (that would abandon the agent's session lock)
+            from core.agents import agent_held_features as _ahf
+            _agent_held = await _ahf(project_dir)
+        if agent is None and old_session_id:
             from core.mcp_client import get_session_feature as _get_sf_reset
-            _feat_dict = await _get_sf_reset(project_dir, old_session_id)
+            _feat_dict = await _get_sf_reset(
+                project_dir, old_session_id,
+                **({"exclude_from_fallback": _agent_held} if _agent_held else {}))
             if _feat_dict:
                 _active_feat_name = _feat_dict.get("name")
         if not _active_feat_name and agent is None:
@@ -350,7 +359,7 @@ class StatusCog(commands.Cog):
                 for _fp in _fdir.glob("*.json"):
                     try:
                         _fd = _json.loads(_fp.read_text(encoding="utf-8"))
-                        if _fd.get("status") == "active":
+                        if _fd.get("status") == "active" and _fd.get("name") not in _agent_held:
                             _active_feat_name = _fd.get("name")
                             break
                     except Exception:

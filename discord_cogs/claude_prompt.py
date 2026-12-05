@@ -7,7 +7,7 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
-from core.agents import agent_feature_refusal, keep_sessions_kwargs, sync_agent_record
+from core.agents import agent_feature_refusal, keep_sessions_kwargs, session_feature_kwargs, sync_agent_record
 from core.discord_streamer import DiscordStreamer
 from core.state import update_project_state
 from core.usage_tracker import fmt_time_until
@@ -1849,7 +1849,8 @@ class ClaudePromptCog(commands.Cog):
         _feature_needs_mcp_registration = False
         if project and default_session_id:
             from core.mcp_client import get_session_feature as _get_sf
-            _feat_dict = await _get_sf(project_dir, default_session_id)
+            _feat_dict = await _get_sf(project_dir, default_session_id,
+                                       **await session_feature_kwargs(project_dir, agent_id))
             feature = Feature.from_dict(_feat_dict["name"], _feat_dict) if _feat_dict else None
         else:
             feature = None

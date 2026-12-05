@@ -302,7 +302,7 @@ async def test_complete_feature_in_agent_thread_triggers_close_agent(env):
     update_project_state(env.project_dir, lambda s: s.update(
         {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
     agent = _make_agent(env, AGENT_A, "a")
-    env.mcp.get_session_feature.side_effect = lambda pdir, sid: {"name": "feat-a"} if sid == "s-old" else None
+    env.mcp.get_session_feature.side_effect = lambda pdir, sid, **kw: {"name": "feat-a"} if sid == "s-old" else None
     agent_cog = SimpleNamespace(close_agent=AsyncMock())
     env.bot.cogs["AgentCog"] = agent_cog
     inter = _interaction(AGENT_A)
@@ -310,7 +310,7 @@ async def test_complete_feature_in_agent_thread_triggers_close_agent(env):
     await env.features_cog.complete_feature.callback(env.features_cog, inter, None)
     await _drain(env.prompt_cog)
 
-    env.mcp.get_session_feature.assert_awaited_with(env.project_dir, "s-old")
+    env.mcp.get_session_feature.assert_awaited_with(env.project_dir, "s-old", fallback=False)
     call = env.bot.claude_runner.calls[-1]
     assert Path(call["project_dir"]) == Path(agent.cwd)
     assert call["session_id"] == "s-old"
@@ -482,7 +482,7 @@ def _seed_project_feature(env):
         {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
     _write_feature(env.project_dir, "feat-p")
     # Simulate get_session_feature's "any active feature" fallback returning the project's feature
-    env.mcp.get_session_feature.side_effect = lambda pdir, sid: {"name": "feat-p"}
+    env.mcp.get_session_feature.side_effect = lambda pdir, sid, **kw: {"name": "feat-p"}
 
 
 async def test_reset_context_command_in_agent_thread_uses_agent_scope(env):
@@ -637,3 +637,58 @@ async def test_mcp_client_sends_keep_list_only_when_given(monkeypatch, tmp_path,
     assert posted[1][1]["keep_active_sessions"] == ["s-y"]
     await fn(tmp_path, "sid", "f")
     assert "keep_active_sessions" not in posted[2][1]
+
+
+# ── I1: project-thread "any active feature" fallbacks skip agents' features ──
+
+async def test_get_session_feature_fallback_controls(monkeypatch, tmp_path):
+    feats = [{"name": "feat-a", "status": "active",
+              "sessions": [{"session_id": "s-a", "status": "active"}]}]
+    monkeypatch.setattr(mcp_client, "get_features", AsyncMock(return_value=feats))
+    assert (await mcp_client.get_session_feature(tmp_path, "unknown"))["name"] == "feat-a"
+    assert await mcp_client.get_session_feature(tmp_path, "unknown", fallback=False) is None
+    assert await mcp_client.get_session_feature(
+        tmp_path, "unknown", exclude_from_fallback={"feat-a"}) is None
+    # an exact session match is never affected
+    assert (await mcp_client.get_session_feature(tmp_path, "s-a", fallback=False))["name"] == "feat-a"
+
+
+async def test_reset_context_in_project_thread_never_takes_an_agents_feature(env):
+    from discord_cogs.status import StatusCog
+    update_project_state(env.project_dir, lambda s: s.__setitem__("default_session_id", "s-parent"))
+    _make_agent(env, AGENT_A, "a")
+    _write_feature(env.project_dir, "feat-a",
+                   sessions=[{"session_id": "s-old", "status": "active"}])
+
+    def _sf(pdir, sid, exclude_from_fallback=(), **kw):
+        return None if "feat-a" in exclude_from_fallback else {"name": "feat-a"}
+    env.mcp.get_session_feature.side_effect = _sf
+    status_cog = StatusCog(env.bot)
+    inter = _interaction(env.project.thread_id)
+
+    await status_cog.reset_context.callback(status_cog, inter)
+    await _drain(env.prompt_cog)
+
+    env.mcp.abandon_feature_sessions.assert_not_awaited()
+    env.mcp.resume_feature_session.assert_not_awaited()
+    assert all("feat-a" not in c["prompt"] for c in env.bot.claude_runner.calls)
+    assert "project session" in _sent_text(inter.response.send_message)
+    agent_state = load_project_state(env.project_dir, AGENT_A)
+    assert agent_state["default_session_id"] == "s-old"
+    assert agent_state["active_feature_name"] == "feat-a"
+
+
+async def test_project_prompt_feature_lookup_excludes_agent_features(env):
+    update_project_state(env.project_dir, lambda s: s.__setitem__("default_session_id", "s-parent"))
+    _make_agent(env, AGENT_A, "a")
+    env.mcp.get_session_feature.side_effect = lambda pdir, sid, **kw: {"name": "feat-p"}
+    msg = MagicMock()
+    msg.channel = _thread(env.project.thread_id)
+    msg.guild = None
+    msg.id = 1
+    item = cp.QueuedPrompt(message=msg, prompt="hi", project=env.project)
+    await env.prompt_cog._process_prompt(item)
+
+    call = env.mcp.get_session_feature.await_args
+    assert call.args == (env.project_dir, "s-parent")
+    assert "feat-a" in call.kwargs["exclude_from_fallback"]
