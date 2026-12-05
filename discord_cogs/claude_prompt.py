@@ -416,18 +416,18 @@ class ClaudePromptCog(commands.Cog):
         feature_name: str,
         action: str,
         prev_session_id: str | None,
-    ) -> bool:
+    ) -> str:
         """Register an agent's new session for feature_name with feature-mcp (never forced).
 
-        On refusal (conflict with a live session the bot doesn't own, or any error) post a
-        message naming the reason, restore the agent's previous session id (the run just
-        overwrote it) and return False; the caller must then not bind the feature.
+        Returns "ok", "conflict" (a live session the bot doesn't own holds the feature) or
+        "error" (feature-mcp error/unreachable). On anything but "ok" post a message naming
+        the reason and restore the agent's previous session id (the run just overwrote it).
         """
         from core.mcp_client import register_feature_session as _register
         result = await _register(project_dir, session_id, feature_name, action,
                                  **keep_sessions_kwargs(project_dir, agent.thread_id))
         if result.get("ok"):
-            return True
+            return "ok"
 
         def _restore(s: dict) -> None:
             s["default_session_id"] = prev_session_id
@@ -448,7 +448,7 @@ class ClaudePromptCog(commands.Cog):
                 f"({result.get('error', 'unknown error')}); the agent's feature was not changed."
             )
         await channel.send(msg)
-        return False
+        return "conflict" if result.get("conflict") else "error"
 
     @staticmethod
     def _agent_context(agent: Agent, project_name: str, project_dir: Path, feature_name: str | None) -> str:
@@ -459,6 +459,8 @@ class ClaudePromptCog(commands.Cog):
             + (f" (git worktree, branch `{agent.branch}`)" if agent.worktree else "")
             + f". Your feature is `{feature_name or agent.feature_name}`. For EVERY `feature_*` MCP call, pass "
             f"project_dir='{project_dir}' (the main project directory), never your working directory."
+            f"\nYour working directory `{agent.cwd}` is also one of the project directories you may "
+            f"access (in addition to the ones listed above)."
         )
 
     def _strip_mention(self, content: str) -> str:
@@ -1240,8 +1242,8 @@ class ClaudePromptCog(commands.Cog):
             )
             if agent is not None:
                 # Agents never bind to a feature feature-mcp refused (e.g. held by a CLI session)
-                if not await self._register_agent_session(
-                        channel, project_dir, agent, last_sid, feature_name, action, prev_session_id):
+                if await self._register_agent_session(
+                        channel, project_dir, agent, last_sid, feature_name, action, prev_session_id) != "ok":
                     return False
             elif action == "start":
                 await _start_fs(project_dir, last_sid, feature_name,
@@ -1308,7 +1310,11 @@ class ClaudePromptCog(commands.Cog):
             f"with a bullet for this feature:\n"
             f"   `- **{feature_name}**: One sentence description. See `{feature_doc_path}`.\n\n"
             f"Preserve all existing CLAUDE.md content outside the Features section. "
-            f"Reply with 'Feature **`{feature_name}`** completed.' when done."
+            + (f"You are working in a git worktree on branch `{agent.branch}`: commit that CLAUDE.md "
+               f"change (and any other uncommitted work) on `{agent.branch}` so the worktree is "
+               f"left clean. "
+               if agent is not None and agent.worktree else "")
+            + f"Reply with 'Feature **`{feature_name}`** completed.' when done."
         )
         self._system_run_labels[thread_id] = f"completing feature **`{feature_name}`**"
         try:
@@ -2020,7 +2026,8 @@ class ClaudePromptCog(commands.Cog):
         loop = asyncio.get_event_loop()
 
         # Auto-register the project's Discord channel ID (fire-and-forget, once per project)
-        if bridgecrew_project_id and project and not state.get("discord_channel_registered"):
+        # (never from an agent thread: the dashboard channel is the project thread)
+        if bridgecrew_project_id and project and agent_id is None and not state.get("discord_channel_registered"):
             from core.bridgecrew_client import update_project as _update_project
             _channel_id_str = str(message.channel.id)
             loop.run_in_executor(
@@ -2167,10 +2174,12 @@ class ClaudePromptCog(commands.Cog):
                 resume_feature_session as _resume_fs,
             )
             if agent is not None:
-                if not await self._register_agent_session(
+                if await self._register_agent_session(
                         message.channel, project_dir, agent, last_session_id, feature.name,
-                        _reg_action, session_id):
-                    # feature-mcp refused: unbind so the agent isn't left on a feature it doesn't hold
+                        _reg_action, session_id) == "conflict":
+                    # feature-mcp refused (held by another session): unbind so the agent isn't
+                    # left on a feature it doesn't hold. On a transient error keep the binding:
+                    # the next prompt registers again.
                     def _unbind(s: dict, _name=feature.name, _prev=_agent_feature_before) -> None:
                         if s.get("active_feature_name") == _name:
                             s.pop("active_feature_name", None)

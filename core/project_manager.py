@@ -11,9 +11,10 @@ from core.state import (
     set_project,
     remove_project as remove_project_from_config,
     load_project_state,
-    save_project_state,
+    update_project_state,
 )
 from core.agents import load_agents, save_agent
+from core.worktree import repair_hint
 from models.agent import Agent
 from models.project import Project
 
@@ -78,6 +79,8 @@ class ProjectManager:
             for agent in load_agents(project_dir):
                 if agent.status != "active":
                     continue
+                if agent.thread_id in self._thread_to_agent:
+                    continue  # already registered: keep the live Agent object (e.g. on /sync-projects)
                 if not Path(agent.cwd).exists():
                     agent.status = "closed"
                     save_agent(project_dir, agent)
@@ -129,7 +132,7 @@ class ProjectManager:
             if outcome == "kept-dirty" and agent.worktree:
                 notes.append(
                     f"Agent `{agent.name}`: worktree kept at `{agent.worktree}` (branch `{agent.branch}`) "
-                    f"because it has uncommitted changes."
+                    f"because it has uncommitted changes. {repair_hint(project_name, agent.worktree)}"
                 )
         return notes
 
@@ -263,23 +266,28 @@ class ProjectManager:
 
             # Ensure .claude-bot/state.json exists and dashboard project is linked
             project_dir = self.workspace / name
-            state = load_project_state(project_dir)
-            if not state.get("bridgecrew_project_id"):
+            _link_id = None
+            if not load_project_state(project_dir).get("bridgecrew_project_id"):
                 try:
                     from core.bridgecrew_client import get_projects as _get_projects, create_project as _create_project
                     dashboard_projects = _get_projects()
                     match = next((p for p in dashboard_projects if p.get("name") == name), None)
                     if match:
-                        state["bridgecrew_project_id"] = match["project_id"]
+                        _link_id = match["project_id"]
                         log.info("Linked project %s to dashboard project %s", name, match["project_id"])
                     else:
                         project_id = _create_project(name)
                         if project_id:
-                            state["bridgecrew_project_id"] = project_id
+                            _link_id = project_id
                             log.info("Created dashboard project for %s: %s", name, project_id)
                 except Exception as exc:
                     log.warning("Failed to link dashboard project for %s: %s", name, exc)
-            save_project_state(project_dir, state)
+
+            def _apply_link(s: dict, _id=_link_id) -> None:
+                if _id and not s.get("bridgecrew_project_id"):
+                    s["bridgecrew_project_id"] = _id
+            # Locked read-modify-write (also ensures state.json exists)
+            state = update_project_state(project_dir, _apply_link)
 
             # Sync features from local feature-mcp JSON store → dashboard
             if state.get("bridgecrew_project_id"):

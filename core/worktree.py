@@ -8,11 +8,17 @@ class WorktreeError(Exception):
     """Raised when a git worktree operation fails; carries git's stderr."""
 
 
-_SAFE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def _valid(part: str) -> bool:
-    return bool(_SAFE.match(part)) and ".." not in part
+    return bool(_SAFE.fullmatch(part)) and ".." not in part
+
+
+def repair_hint(project: str, worktree: str | Path) -> str:
+    """Advice for a worktree kept when its project was archived (the bot never runs this)."""
+    return (f"After `/archive-project` the repository lives in `.archived/{project}`; to reconnect "
+            f"the kept worktree run `git worktree repair {worktree}` from `.archived/{project}`.")
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
@@ -45,8 +51,11 @@ def create_worktree(
     project_dir: Path, project: str, name: str, base_branch: str
 ) -> tuple[Path, str]:
     project_dir = Path(project_dir)
-    if not _valid(project) or not _valid(name):
-        raise WorktreeError(f"Invalid project/name (path escapes): {project!r} {name!r}")
+    if not _valid(project):
+        raise WorktreeError(
+            f"Project name {project!r} can't be used for a worktree (allowed: letters, digits, '.', '_', '-')")
+    if not _valid(name):
+        raise WorktreeError(f"Invalid agent name for a worktree: {name!r}")
     if not base_branch or base_branch.startswith("-"):
         raise WorktreeError(f"Invalid base branch: {base_branch!r}")
     root = (project_dir / ".." / ".agent-worktrees").resolve()

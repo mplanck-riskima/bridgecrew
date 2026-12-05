@@ -22,6 +22,7 @@ from core.worktree import (
     is_dirty,
     is_valid_base,
     remove_worktree,
+    repair_hint,
 )
 from discord_cogs import captains_only
 from discord_cogs.features import _list_feature_dicts, feature_autocomplete_choices
@@ -489,6 +490,8 @@ class AgentCog(commands.Cog):
                          f"merge `{agent.branch}` yourself when ready.")
         if kept_reason:
             lines.append(f"The worktree `{agent.worktree}` was left in place because {kept_reason}.")
+            if project_archived:
+                lines.append(repair_hint(agent.project, agent.worktree))
         elif agent.worktree:
             lines.append(f"Worktree `{agent.worktree}` removed.")
         if feature_note:

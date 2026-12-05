@@ -15,6 +15,7 @@ FILES = [
     "discord_cogs/features.py",
     "discord_cogs/status.py",
     "discord_cogs/personas.py",
+    "core/project_manager.py",
 ]
 
 LOAD_NAME = "load_project_state"
