@@ -11,6 +11,7 @@ from core.discord_streamer import DiscordStreamer
 from core.usage_tracker import fmt_time_until
 from discord import app_commands
 from discord_cogs import has_captain_role, captains_only, REQUIRED_ROLE
+from models.agent import Agent
 from models.feature import Feature
 
 SEND_FILE_PATTERN = re.compile(r"\[send-file:\s*(.+?)\]")
@@ -105,7 +106,7 @@ class _PendingFeature:
 class FeatureGateSelect(discord.ui.Select):
     """Dropdown shown when a prompt arrives with no active feature."""
 
-    def __init__(self, features: list, project_dir, bot):
+    def __init__(self, features: list, project_dir, bot, agent_id: int | None = None):
         options = []
         # Always offer Bugs & Fixes first
         bugs_exists = any(f.name == BUGS_AND_FIXES for f in features)
@@ -129,6 +130,7 @@ class FeatureGateSelect(discord.ui.Select):
         ))
         super().__init__(placeholder="Select a feature before continuing...", options=options)
         self.project_dir = project_dir
+        self.agent_id = agent_id
         self.bot = bot
         self.selected_feature = None
         self.event = asyncio.Event()
@@ -159,7 +161,7 @@ class FeatureGateSelect(discord.ui.Select):
         def _apply_gate(s: dict) -> None:
             s["pending_feature_op"] = {"action": "resume" if exists else "start", "name": choice}
             s["active_feature_name"] = choice
-        _ups(self.project_dir, _apply_gate)
+        _ups(self.project_dir, _apply_gate, agent_id=self.agent_id)
         self.selected_feature = _PendingFeature(name=choice)
 
         scope = ""
@@ -187,7 +189,7 @@ class NewFeatureModal(discord.ui.Modal, title="New Feature"):
         def _apply_modal(s: dict) -> None:
             s["pending_feature_op"] = {"action": "start", "name": name}
             s["active_feature_name"] = name
-        _ups_modal(self.gate_select.project_dir, _apply_modal)
+        _ups_modal(self.gate_select.project_dir, _apply_modal, agent_id=self.gate_select.agent_id)
         self.gate_select.selected_feature = _PendingFeature(name=name)
         await interaction.response.edit_message(
             content=f"Started feature **`{name}`**. Processing prompt...",
@@ -197,9 +199,9 @@ class NewFeatureModal(discord.ui.Modal, title="New Feature"):
 
 
 class FeatureGateView(discord.ui.View):
-    def __init__(self, features: list, project_dir, bot):
+    def __init__(self, features: list, project_dir, bot, agent_id: int | None = None):
         super().__init__(timeout=120)
-        self.select = FeatureGateSelect(features, project_dir, bot)
+        self.select = FeatureGateSelect(features, project_dir, bot, agent_id=agent_id)
         self.add_item(self.select)
 
     async def on_timeout(self):
@@ -216,6 +218,7 @@ class QueuedPrompt:
     cancelled: bool = False
     queue_message: object = None  # discord.Message showing the queued notification
     voice_attachment: object = None  # discord.Attachment for Discord voice messages
+    agent: Agent | None = None  # set when the prompt came from an agent thread
 
 
 @dataclass
@@ -359,6 +362,24 @@ class ClaudePromptCog(commands.Cog):
         queue = self._queues.get(thread_id)
         return queue is not None and not queue.empty()
 
+    def _scope_for(self, thread_id: int) -> tuple["object | None", Path, Path, int | None]:
+        """Resolve (project, project_dir, run_dir, agent_id) for a thread.
+
+        Agent threads: project_dir is the MAIN project dir (state root, feature-mcp key),
+        run_dir is the agent's cwd, agent_id is the agent thread id.
+        Project threads: run_dir == project_dir and agent_id is None.
+        Unknown/closed-agent threads: project is None.
+        """
+        pm = self.bot.project_manager
+        agent = pm.get_agent_by_thread(thread_id)
+        project = pm.get_project_by_thread(thread_id)
+        if project is None:
+            return None, Path(__file__).resolve().parent.parent, Path(__file__).resolve().parent.parent, None
+        project_dir = pm.get_project_dir(project)
+        if agent is not None and agent.status == "active":
+            return project, project_dir, Path(agent.cwd), agent.thread_id
+        return project, project_dir, project_dir, None
+
     def _strip_mention(self, content: str) -> str:
         """Remove bot mention from message content."""
         prompt = content
@@ -478,11 +499,12 @@ class ClaudePromptCog(commands.Cog):
         # Resolve project from thread
         project = self.bot.project_manager.get_project_by_thread(message.channel.id)
         if not project:
-            return
+            return  # unknown thread, or a closed agent's thread
+        agent = self.bot.project_manager.get_agent_by_thread(message.channel.id)
 
         thread_id = message.channel.id
         regular_atts = [a for a in message.attachments if a is not voice_att]
-        queued = QueuedPrompt(message=message, prompt=prompt, project=project, attachments=regular_atts, voice_attachment=voice_att)
+        queued = QueuedPrompt(message=message, prompt=prompt, project=project, attachments=regular_atts, voice_attachment=voice_att, agent=agent)
 
         # Get or create queue for this thread
         if thread_id not in self._queues:
@@ -596,6 +618,7 @@ class ClaudePromptCog(commands.Cog):
                 prompt=f"continue the work relayed to prompt: {current.prompt}",
                 project=current.project,
                 was_queued=True,
+                agent=current.agent,
             )
             dq.insert(1, continue_item)
         elif current is None:
@@ -656,11 +679,14 @@ class ClaudePromptCog(commands.Cog):
                           show_prompt_preview: bool = False,
                           is_scheduled: bool = False,
                           initial_text: str = "",
-                          display_feature_name: str = "") -> tuple[str | None, str | None, str]:
+                          display_feature_name: str = "",
+                          agent_id: int | None = None) -> tuple[str | None, str | None, str]:
         """Run Claude and stream to Discord. Returns (last_session_id, pending_question, response_text).
 
         project_dir: project root — used for state, token tracking, file security
         run_dir: Claude's working directory — may be a subdirectory when a feature targets one
+        agent_id: when set, session/model/cost state is written to the agent's state file
+            (cost is also rolled into the project state); None = project scope
         model: optional model override (e.g. 'claude-opus-4-6')
         guild/project_name: used for autonomous voice notifications
         show_prompt_preview: include a truncated prompt preview in the Thinking... message
@@ -730,7 +756,7 @@ class ClaudePromptCog(commands.Cog):
                                 s["default_session_id"] = _ev.session_id
                             if _ev.model:
                                 s["model"] = _ev.model
-                        _ups_result(project_dir, _apply_result)
+                        _ups_result(project_dir, _apply_result, agent_id=agent_id)
 
                     # If Claude rotated the session ID (--resume creates a new file),
                     # re-register with MCP so get_session_feature finds it next time
@@ -781,8 +807,13 @@ class ClaudePromptCog(commands.Cog):
                                 _prev_accumulated = float(s.get(_k, 0.0))
                                 _cost_box.append(max(0.0, _new - _prev_accumulated))
                                 s[_k] = _new
-                            _ups_cost(project_dir, _apply_cost)
+                            _ups_cost(project_dir, _apply_cost, agent_id=agent_id)
                             _cost = _cost_box[0]
+                            if agent_id is not None:
+                                # Roll the agent's cost delta into the parent project's state
+                                def _rollup_cost(s: dict, _k=_session_cost_key, _d=_cost) -> None:
+                                    s[_k] = float(s.get(_k, 0.0)) + _d
+                                _ups_cost(project_dir, _rollup_cost)
                         else:
                             _cost = _new_accumulated
                         if feature and last_session_id:
@@ -1565,7 +1596,14 @@ class ClaudePromptCog(commands.Cog):
         message = item.message
         prompt = item.prompt
         project = item.project
+        agent = item.agent
         runner = self.bot.claude_runner
+
+        # Agent closed while this prompt was queued — drop it
+        if agent is not None and self.bot.project_manager.get_agent_by_thread(agent.thread_id) is None:
+            log.info("Skipping prompt for closed agent thread %s", agent.thread_id)
+            return
+        agent_id = agent.thread_id if agent is not None else None
 
         # Detect order marker and strip it from the prompt
         import re as _re
@@ -1618,11 +1656,14 @@ class ClaudePromptCog(commands.Cog):
                     project_dir = _p_dir
                     break
 
-        # Load project state early — needed to find the active feature by session_id
+        # Load project state early — needed to find the active feature by session_id.
+        # Agent threads: session/feature/model keys come from the agent's state file
+        # (scope_state); project-only keys (bridgecrew_project_id, ...) from `state`.
         from core.state import load_project_state
         state = load_project_state(project_dir)
-        default_session_id = state.get("default_session_id")
-        preferred_model = state.get("preferred_model")
+        scope_state = load_project_state(project_dir, agent_id) if agent_id is not None else state
+        default_session_id = scope_state.get("default_session_id")
+        preferred_model = scope_state.get("preferred_model")
 
         # Get active feature for this Discord session by matching the last known session_id
         _feature_needs_mcp_registration = False
@@ -1637,7 +1678,7 @@ class ClaudePromptCog(commands.Cog):
         # This covers the case where the gate was used to pick a feature but feature_start/
         # feature_resume was never called (so MCP doesn't know about the session yet).
         if project and not feature:
-            _active_feat_name = state.get("active_feature_name")
+            _active_feat_name = scope_state.get("active_feature_name")
             if _active_feat_name:
                 import json as _json_af, re as _re_af
                 _snake = _active_feat_name.lower().replace("&", "and")
@@ -1652,9 +1693,9 @@ class ClaudePromptCog(commands.Cog):
                             feature = Feature.from_dict(_active_feat_name, _fd)
                         else:
                             # Feature was completed/discarded — clear the stale state entry
-                            state.pop("active_feature_name", None)
+                            scope_state.pop("active_feature_name", None)
                             from core.state import update_project_state as _ups_clear
-                            _ups_clear(project_dir, lambda s: s.pop("active_feature_name", None))
+                            _ups_clear(project_dir, lambda s: s.pop("active_feature_name", None), agent_id=agent_id)
                     except Exception:
                         pass
                 if not feature and _active_feat_name:
@@ -1685,12 +1726,14 @@ class ClaudePromptCog(commands.Cog):
                 def _apply_default_feat(s: dict) -> None:
                     s["pending_feature_op"] = {"action": "resume" if exists else "start", "name": _default_feat_name}
                     s["active_feature_name"] = _default_feat_name
-                state = _ups_dft(project_dir, _apply_default_feat)
+                scope_state = _ups_dft(project_dir, _apply_default_feat, agent_id=agent_id)
+                if agent_id is None:
+                    state = scope_state
                 feature = _PendingFeature(name=_default_feat_name)
-                default_session_id = state.get("default_session_id")
+                default_session_id = scope_state.get("default_session_id")
                 _feature_needs_mcp_registration = True
             else:
-                view = FeatureGateView(features, project_dir, self.bot)
+                view = FeatureGateView(features, project_dir, self.bot, agent_id=agent_id)
                 from core.discord_streamer import discord_retry
                 gate_msg = await discord_retry(message.channel.send(
                     "No active feature — pick one before I start working:",
@@ -1708,7 +1751,8 @@ class ClaudePromptCog(commands.Cog):
                 # Feature was just selected from the gate — MCP doesn't know about this session yet.
                 # Reload state because the gate callback saved active_feature_name.
                 state = load_project_state(project_dir)
-                default_session_id = state.get("default_session_id")
+                scope_state = load_project_state(project_dir, agent_id) if agent_id is not None else state
+                default_session_id = scope_state.get("default_session_id")
                 _feature_needs_mcp_registration = True
 
         # Override feature/session when a scheduled order specifies a feature by name
@@ -1777,9 +1821,10 @@ class ClaudePromptCog(commands.Cog):
             )
 
         # If the active feature targets a subdirectory, use that as Claude's working dir
-        run_dir = project_dir
+        # (agent threads run in the agent's cwd instead of the project root)
+        run_dir = Path(agent.cwd) if agent is not None else project_dir
         if feature and feature.subdir:
-            candidate = project_dir / feature.subdir
+            candidate = run_dir / feature.subdir
             if candidate.is_dir():
                 run_dir = candidate
 
@@ -1842,6 +1887,14 @@ class ClaudePromptCog(commands.Cog):
                 pass
 
         workspace_context = self._build_project_context(include_paths=True)
+        if agent is not None:
+            workspace_context += (
+                f"\n\n## Agent context\n"
+                f"You are agent `{agent.name}` of project `{project.name}`, working in `{agent.cwd}`"
+                + (f" (git worktree, branch `{agent.branch}`)" if agent.worktree else "")
+                + f". Your feature is `{agent.feature_name}`. For EVERY `feature_*` MCP call, pass "
+                f"project_dir='{project_dir}' (the main project directory), never your working directory."
+            )
 
         # Determine which MCP registration action to take after the run.
         # The bot registers the session via REST using the real CLI UUID, so Claude
@@ -1882,6 +1935,7 @@ class ClaudePromptCog(commands.Cog):
             project_name=project_name,
             show_prompt_preview=False,
             is_scheduled=is_scheduled,
+            agent_id=agent_id,
             initial_text=f"*Processing queued prompt:* `{(prompt[:120] + '...') if len(prompt) > 120 else prompt}`\n\n" if item.was_queued else "",
         )
 
@@ -1959,6 +2013,7 @@ class ClaudePromptCog(commands.Cog):
                 model=preferred_model,
                 guild=guild,
                 project_name=project_name,
+                agent_id=agent_id,
             )
 
         # Clean up downloaded attachments
