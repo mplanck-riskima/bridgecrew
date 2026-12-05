@@ -149,6 +149,46 @@ async def resume_feature_session(
             return False
 
 
+async def register_feature_session(
+    project_dir: Path,
+    session_id: str,
+    feature_name: str,
+    action: str,
+) -> dict:
+    """Register a session for a feature (action "start" | "resume") without forcing, and
+    return the outcome instead of a bare bool, so callers can tell a conflict apart:
+
+    {"ok": True} on success; {"ok": False, "conflict": True, "conflicting_session_id": ...}
+    when another live session holds the feature; {"ok": False, "error": "..."} otherwise
+    (server error body, non-200, or unreachable server).
+    start_feature_session/resume_feature_session keep their original semantics.
+    """
+    if action == "start":
+        url = f"{MCP_BASE}/api/projects/{_encode(project_dir)}/features/{_encode(feature_name)}/start"
+        payload = {"session_id": session_id, "force": False}
+    else:
+        url = f"{MCP_BASE}/api/projects/{_encode(project_dir)}/sessions/{session_id}/resume"
+        payload = {"feature_name": feature_name, "force": False}
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        try:
+            r = await client.post(url, json=payload)
+        except Exception as exc:
+            logger.warning("feature-mcp register_feature_session failed: %s", exc)
+            return {"ok": False, "error": f"feature-mcp unreachable: {exc}"}
+    if r.status_code != 200:
+        return {"ok": False, "error": f"feature-mcp returned HTTP {r.status_code}"}
+    try:
+        body = r.json()
+    except ValueError:
+        return {"ok": False, "error": "feature-mcp returned a non-JSON reply"}
+    if body.get("status") == "conflict":
+        return {"ok": False, "conflict": True,
+                "conflicting_session_id": body.get("conflicting_session_id")}
+    if "error" in body:
+        return {"ok": False, "error": str(body["error"])}
+    return {"ok": True}
+
+
 async def abandon_feature_sessions(project_dir: Path, feature_name: str) -> int | None:
     """Abandon all active sessions for a feature.
     Returns the number of sessions abandoned on success, or None on failure."""

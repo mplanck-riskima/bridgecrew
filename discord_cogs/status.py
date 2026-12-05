@@ -301,19 +301,26 @@ class StatusCog(commands.Cog):
             return
 
         project_dir = self.bot.project_manager.get_project_dir(project)
+        prompt_cog = self.bot.get_cog("ClaudePromptCog")
+        # Agent threads reset the AGENT's session and feature (feature-mcp still keyed by project_dir)
+        agent = prompt_cog._agent_for(channel.id) if prompt_cog else None
 
         from core.state import load_project_state
-        state = load_project_state(project_dir)
+        state = load_project_state(project_dir, agent.thread_id if agent is not None else None)
         old_session_id = state.get("default_session_id")
 
         # Determine the active feature name for the queue description
         _active_feat_name = None
-        if old_session_id:
+        if agent is not None:
+            # Only the agent's own binding - never the session/active-feature fallbacks below,
+            # which would pick up the project thread's feature
+            _active_feat_name = state.get("active_feature_name") or agent.feature_name or None
+        elif old_session_id:
             from core.mcp_client import get_session_feature as _get_sf_reset
             _feat_dict = await _get_sf_reset(project_dir, old_session_id)
             if _feat_dict:
                 _active_feat_name = _feat_dict.get("name")
-        if not _active_feat_name:
+        if not _active_feat_name and agent is None:
             import json as _json
             _fdir = project_dir / ".claude" / "features"
             if _fdir.exists():
@@ -329,13 +336,13 @@ class StatusCog(commands.Cog):
         label = f"feature **`{_active_feat_name}`**" if _active_feat_name else "project session"
         await interaction.response.send_message(f"Resetting context for {label}...", ephemeral=True)
 
-        prompt_cog = self.bot.get_cog("ClaudePromptCog")
         if prompt_cog:
             queued = await prompt_cog.enqueue_reset_context(
                 channel=channel,
                 project_dir=project_dir,
                 feature_name=_active_feat_name or "",
                 old_session_id=old_session_id,
+                agent=agent,
             )
             if queued:
                 try:

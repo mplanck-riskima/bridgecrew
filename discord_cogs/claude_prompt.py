@@ -406,6 +406,48 @@ class ClaudePromptCog(commands.Cog):
                              agent_id=agent_id)
         self._sync_agent(agent_id, feature_name=feature_name)
 
+    async def _register_agent_session(
+        self,
+        channel,
+        project_dir: Path,
+        agent: Agent,
+        session_id: str,
+        feature_name: str,
+        action: str,
+        prev_session_id: str | None,
+    ) -> bool:
+        """Register an agent's new session for feature_name with feature-mcp (never forced).
+
+        On refusal (conflict with a live session the bot doesn't own, or any error) post a
+        message naming the reason, restore the agent's previous session id (the run just
+        overwrote it) and return False; the caller must then not bind the feature.
+        """
+        from core.mcp_client import register_feature_session as _register
+        result = await _register(project_dir, session_id, feature_name, action)
+        if result.get("ok"):
+            return True
+
+        def _restore(s: dict) -> None:
+            s["default_session_id"] = prev_session_id
+            sync_agent_record(s, session_id=prev_session_id or "")
+        update_project_state(project_dir, _restore, agent_id=agent.thread_id)
+        self._sync_agent(agent.thread_id, session_id=prev_session_id or "")
+
+        if result.get("conflict"):
+            sid = result.get("conflicting_session_id") or "?"
+            msg = (
+                f"Feature **`{feature_name}`** is already held by another session (`{sid[:8]}`, "
+                f"not a bot thread - e.g. a CLI session). An agent can't take it over; finish it "
+                f"there, or clear a stale lock with `/abandon-feature-sessions`."
+            )
+        else:
+            msg = (
+                f"Couldn't register **`{feature_name}`** with feature-mcp "
+                f"({result.get('error', 'unknown error')}); the agent's feature was not changed."
+            )
+        await channel.send(msg)
+        return False
+
     @staticmethod
     def _agent_context(agent: Agent, project_name: str, project_dir: Path, feature_name: str | None) -> str:
         """The "Agent context" system-context section for runs in an agent thread."""
@@ -1151,8 +1193,11 @@ class ClaudePromptCog(commands.Cog):
             await channel.send(refusal)
             return
         workspace_context = self._build_project_context(include_paths=True)
+        prev_session_id = None
         if agent is not None:
             workspace_context += self._agent_context(agent, agent.project, project_dir, feature_name)
+            from core.state import load_project_state as _lps_prev
+            prev_session_id = _lps_prev(project_dir, agent_id).get("default_session_id")
         prompt = (
             f"Reply: 'Ready to work on **`{feature_name}`**.' Nothing else."
             if action == "start"
@@ -1188,7 +1233,12 @@ class ClaudePromptCog(commands.Cog):
                 start_feature_session as _start_fs,
                 resume_feature_session as _resume_fs,
             )
-            if action == "start":
+            if agent is not None:
+                # Agents never bind to a feature feature-mcp refused (e.g. held by a CLI session)
+                if not await self._register_agent_session(
+                        channel, project_dir, agent, last_sid, feature_name, action, prev_session_id):
+                    return
+            elif action == "start":
                 await _start_fs(project_dir, last_sid, feature_name)
             else:
                 await _resume_fs(project_dir, last_sid, feature_name)
@@ -1446,6 +1496,11 @@ class ClaudePromptCog(commands.Cog):
         thread_id = channel.id
         agent_id = agent.thread_id if agent is not None else None
         run_dir = Path(agent.cwd) if agent is not None else project_dir
+        refusal = await agent_feature_refusal(project_dir, feature_name, agent)
+        if refusal:
+            # Never reset/abandon a feature another bot session holds
+            await channel.send(refusal)
+            return
         workspace_context = self._build_project_context(include_paths=True)
         if agent is not None:
             workspace_context += self._agent_context(agent, agent.project, project_dir, feature_name or None)
@@ -1517,7 +1572,11 @@ class ClaudePromptCog(commands.Cog):
 
             if last_sid:
                 from core.mcp_client import resume_feature_session as _resume_fs
-                await _resume_fs(project_dir, last_sid, feature_name)
+                if agent is not None:
+                    await self._register_agent_session(
+                        channel, project_dir, agent, last_sid, feature_name, "resume", None)
+                else:
+                    await _resume_fs(project_dir, last_sid, feature_name)
 
         elif feature_name:
             # Feature active but no existing session — fresh resume
@@ -1717,6 +1776,7 @@ class ClaudePromptCog(commands.Cog):
             log.info("Skipping prompt for closed agent thread %s", agent.thread_id)
             return
         agent_id = agent.thread_id if agent is not None else None
+        _agent_feature_before = agent.feature_name if agent is not None else None
 
         # Detect order marker and strip it from the prompt
         import re as _re
@@ -2074,7 +2134,19 @@ class ClaudePromptCog(commands.Cog):
                 start_feature_session as _start_fs,
                 resume_feature_session as _resume_fs,
             )
-            if _reg_action == "start":
+            if agent is not None:
+                if not await self._register_agent_session(
+                        message.channel, project_dir, agent, last_session_id, feature.name,
+                        _reg_action, session_id):
+                    # feature-mcp refused: unbind so the agent isn't left on a feature it doesn't hold
+                    def _unbind(s: dict, _name=feature.name, _prev=_agent_feature_before) -> None:
+                        if s.get("active_feature_name") == _name:
+                            s.pop("active_feature_name", None)
+                            s.pop("pending_feature_op", None)
+                        sync_agent_record(s, feature_name=_prev)
+                    update_project_state(project_dir, _unbind, agent_id=agent_id)
+                    self._sync_agent(agent_id, feature_name=_agent_feature_before)
+            elif _reg_action == "start":
                 await _start_fs(project_dir, last_session_id, feature.name)
             else:
                 await _resume_fs(project_dir, last_session_id, feature.name)

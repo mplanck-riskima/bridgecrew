@@ -67,6 +67,8 @@ def env(fake_bot, monkeypatch):
         resume_feature_session=AsyncMock(return_value=True),
         complete_feature=AsyncMock(return_value=True),
         post_cost=AsyncMock(),
+        register_feature_session=AsyncMock(return_value={"ok": True}),
+        abandon_feature_sessions=AsyncMock(return_value=1),
     )
     for name, fn in vars(mcp).items():
         monkeypatch.setattr(mcp_client, name, fn)
@@ -79,6 +81,7 @@ def env(fake_bot, monkeypatch):
     features_cog = fc.FeaturesCog(bot)
     bot.cogs["ClaudePromptCog"] = prompt_cog
     bot.cogs["FeaturesCog"] = features_cog
+    bot.get_cog = lambda name: bot.cogs.get(name)
     bot.claude_runner.events = lambda kw: [
         StreamEvent(type="text", content="ok"),
         StreamEvent(type="result", session_id=f"s-run-{kw['thread_id']}", cost_usd=0.1,
@@ -165,7 +168,9 @@ async def test_start_feature_in_agent_thread_updates_agent_file_only(env):
     assert call["thread_id"] == AGENT_A
     assert f"project_dir='{env.project_dir}'" in call["workspace_context"]
     # feature-mcp registration uses the MAIN project dir
-    env.mcp.start_feature_session.assert_awaited_with(env.project_dir, f"s-run-{AGENT_A}", "feat-new")
+    env.mcp.register_feature_session.assert_awaited_with(
+        env.project_dir, f"s-run-{AGENT_A}", "feat-new", "start")
+    env.mcp.start_feature_session.assert_not_awaited()
 
     agent_state = load_project_state(env.project_dir, AGENT_A)
     assert agent_state["active_feature_name"] == "feat-new"
@@ -192,6 +197,17 @@ async def test_project_thread_feature_init_unchanged(env):
     assert state["active_feature_name"] == "feat-p"
     assert state["default_session_id"] == f"s-run-{env.project.thread_id}"
     assert not (env.project_dir / ".claude-bot" / "agents").exists()
+    # Project threads keep the original (result-ignoring) registration call
+    env.mcp.start_feature_session.assert_awaited_with(
+        env.project_dir, f"s-run-{env.project.thread_id}", "feat-p")
+    env.mcp.register_feature_session.assert_not_awaited()
+
+
+async def test_project_thread_ignores_mcp_conflict_as_before(env):
+    env.mcp.start_feature_session.return_value = False  # e.g. a conflict
+    await env.prompt_cog._feature_init_impl(
+        _thread(env.project.thread_id), env.project_dir, "feat-p", "start")
+    assert load_project_state(env.project_dir)["active_feature_name"] == "feat-p"
 
 
 # ── Refusal when another live session holds the feature ──────────────────────
@@ -313,6 +329,7 @@ async def test_complete_feature_without_agent_cog_is_harmless(env):
     await env.prompt_cog._feature_complete_impl(channel, env.project_dir, "feat-a", "s-old", agent=agent)
     await asyncio.sleep(0)
     env.mcp.complete_feature.assert_awaited()
+    assert not env.prompt_cog._agent_close_tasks
 
 
 async def test_complete_feature_in_project_thread_does_not_close_agents(env):
@@ -419,3 +436,147 @@ async def test_resolve_project_returns_agent(env):
     assert project is env.project and project_dir == env.project_dir and got is agent
     project, project_dir, got = env.features_cog._resolve_project(_interaction(env.project.thread_id))
     assert project is env.project and got is None
+
+
+# ── feature-mcp conflict (holder is not a bot session) ───────────────────────
+
+@pytest.mark.parametrize("action", ["start", "resume"])
+async def test_agent_feature_init_refused_on_mcp_conflict(env, action):
+    agent = _make_agent(env, AGENT_A, "a")
+    env.mcp.register_feature_session.return_value = {
+        "ok": False, "conflict": True, "conflicting_session_id": "cli-session-1234"}
+    channel = _thread(AGENT_A)
+
+    await env.prompt_cog._feature_init_impl(channel, env.project_dir, "feat-cli", action, agent=agent)
+
+    env.mcp.register_feature_session.assert_awaited_with(
+        env.project_dir, f"s-run-{AGENT_A}", "feat-cli", action)
+    msg = _sent_text(channel.send)
+    assert "feat-cli" in msg and "another session" in msg and "cli-sess" in msg
+    agent_state = load_project_state(env.project_dir, AGENT_A)
+    assert agent_state["active_feature_name"] == "feat-a"
+    assert agent_state["agent"]["feature_name"] == "feat-a"
+    # The run's new session is rolled back to the agent's previous one
+    assert agent_state["default_session_id"] == "s-old"
+    assert agent_state["agent"]["session_id"] == "s-old"
+    assert env.bot.project_manager.get_agent_by_thread(AGENT_A).feature_name == "feat-a"
+    assert env.bot.project_manager.get_agent_by_thread(AGENT_A).session_id == "s-old"
+
+
+async def test_agent_feature_init_refused_on_mcp_error(env):
+    agent = _make_agent(env, AGENT_A, "a")
+    env.mcp.register_feature_session.return_value = {"ok": False, "error": "feature-mcp unreachable"}
+    channel = _thread(AGENT_A)
+
+    await env.prompt_cog._feature_init_impl(channel, env.project_dir, "feat-new", "start", agent=agent)
+
+    assert "unreachable" in _sent_text(channel.send)
+    assert load_project_state(env.project_dir, AGENT_A)["active_feature_name"] == "feat-a"
+
+
+# ── /reset-context command scope ─────────────────────────────────────────────
+
+def _seed_project_feature(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    _write_feature(env.project_dir, "feat-p")
+    # Simulate get_session_feature's "any active feature" fallback returning the project's feature
+    env.mcp.get_session_feature.side_effect = lambda pdir, sid: {"name": "feat-p"}
+
+
+async def test_reset_context_command_in_agent_thread_uses_agent_scope(env):
+    from discord_cogs.status import StatusCog
+    _seed_project_feature(env)
+    agent = _make_agent(env, AGENT_A, "a")
+    status_cog = StatusCog(env.bot)
+    inter = _interaction(AGENT_A)
+
+    await status_cog.reset_context.callback(status_cog, inter)
+    await _drain(env.prompt_cog)
+
+    calls = env.bot.claude_runner.calls
+    assert calls and all(c["thread_id"] == AGENT_A for c in calls)
+    assert all(Path(c["project_dir"]) == Path(agent.cwd) for c in calls)
+    assert calls[0]["session_id"] == "s-old"  # the agent's session, not s-parent
+    assert "feat-a" in calls[0]["prompt"] and "feat-p" not in calls[0]["prompt"]
+    env.mcp.abandon_feature_sessions.assert_awaited_once_with(env.project_dir, "feat-a")
+    env.mcp.register_feature_session.assert_awaited_with(
+        env.project_dir, f"s-run-{AGENT_A}", "feat-a", "resume")
+    env.mcp.resume_feature_session.assert_not_awaited()
+    project_state = load_project_state(env.project_dir)
+    assert project_state["default_session_id"] == "s-parent"
+    assert project_state["active_feature_name"] == "feat-p"
+    assert load_project_state(env.project_dir, AGENT_A)["default_session_id"] == f"s-run-{AGENT_A}"
+
+
+async def test_reset_context_command_in_project_thread_unchanged(env):
+    from discord_cogs.status import StatusCog
+    _seed_project_feature(env)
+    _make_agent(env, AGENT_A, "a")
+    status_cog = StatusCog(env.bot)
+    inter = _interaction(env.project.thread_id)
+
+    await status_cog.reset_context.callback(status_cog, inter)
+    await _drain(env.prompt_cog)
+
+    calls = env.bot.claude_runner.calls
+    assert calls[0]["session_id"] == "s-parent"
+    assert all(Path(c["project_dir"]) == env.project_dir for c in calls)
+    env.mcp.abandon_feature_sessions.assert_awaited_once_with(env.project_dir, "feat-p")
+    env.mcp.resume_feature_session.assert_awaited_with(
+        env.project_dir, f"s-run-{env.project.thread_id}", "feat-p")
+    env.mcp.register_feature_session.assert_not_awaited()
+    assert load_project_state(env.project_dir, AGENT_A)["default_session_id"] == "s-old"
+
+
+# ── mcp_client.register_feature_session parses feature-mcp replies ───────────
+
+class _FakeResp:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+def _fake_httpx(monkeypatch, resp):
+    import httpx
+    posted = []
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            posted.append((url, json))
+            return resp
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    return posted
+
+
+@pytest.mark.parametrize("body,expected", [
+    ({"status": "started", "feature_name": "f"}, {"ok": True}),
+    ({"status": "resumed", "feature_name": "f"}, {"ok": True}),
+    ({"status": "conflict", "conflicting_session_id": "cli-1", "warning": "w"},
+     {"ok": False, "conflict": True, "conflicting_session_id": "cli-1"}),
+    ({"error": "Feature 'f' not found"}, {"ok": False, "error": "Feature 'f' not found"}),
+])
+async def test_register_feature_session_parses_reply(monkeypatch, tmp_path, body, expected):
+    posted = _fake_httpx(monkeypatch, _FakeResp(200, body))
+    assert await mcp_client.register_feature_session(tmp_path, "sid", "f", "start") == expected
+    assert posted[0][1] == {"session_id": "sid", "force": False}
+
+
+async def test_register_feature_session_http_error_and_resume_payload(monkeypatch, tmp_path):
+    posted = _fake_httpx(monkeypatch, _FakeResp(500, {}))
+    result = await mcp_client.register_feature_session(tmp_path, "sid", "f", "resume")
+    assert result["ok"] is False and "500" in result["error"]
+    assert "/sessions/sid/resume" in posted[0][0]
+    assert posted[0][1] == {"feature_name": "f", "force": False}
