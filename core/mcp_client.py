@@ -14,6 +14,15 @@ def _encode(project_dir: Path | str) -> str:
     return quote(str(project_dir), safe="")
 
 
+def _with_keep(payload: dict, keep_active_sessions: list[str] | None) -> dict:
+    """Add feature-mcp's opt-in keep_active_sessions to a start/resume payload: other active
+    features held by these live sessions (other bot scopes) are not auto-suspended.
+    Omitted when empty, so plain-project requests are unchanged."""
+    if keep_active_sessions:
+        payload = {**payload, "keep_active_sessions": list(keep_active_sessions)}
+    return payload
+
+
 async def get_features(project_dir: Path) -> list[dict]:
     """List all features for the project."""
     url = f"{MCP_BASE}/api/projects/{_encode(project_dir)}/features"
@@ -114,12 +123,14 @@ async def start_feature_session(
     session_id: str,
     feature_name: str,
     force: bool = False,
+    keep_active_sessions: list[str] | None = None,
 ) -> bool:
     """Register a new feature session with the MCP server using the real CLI session UUID."""
     url = f"{MCP_BASE}/api/projects/{_encode(project_dir)}/features/{_encode(feature_name)}/start"
     async with httpx.AsyncClient(timeout=5.0) as client:
         try:
-            r = await client.post(url, json={"session_id": session_id, "force": force})
+            r = await client.post(url, json=_with_keep(
+                {"session_id": session_id, "force": force}, keep_active_sessions))
             if r.status_code == 200:
                 body = r.json()
                 return "error" not in body
@@ -134,12 +145,14 @@ async def resume_feature_session(
     session_id: str,
     feature_name: str,
     force: bool = False,
+    keep_active_sessions: list[str] | None = None,
 ) -> bool:
     """Register a resumed feature session with the MCP server using the real CLI session UUID."""
     url = f"{MCP_BASE}/api/projects/{_encode(project_dir)}/sessions/{session_id}/resume"
     async with httpx.AsyncClient(timeout=5.0) as client:
         try:
-            r = await client.post(url, json={"feature_name": feature_name, "force": force})
+            r = await client.post(url, json=_with_keep(
+                {"feature_name": feature_name, "force": force}, keep_active_sessions))
             if r.status_code == 200:
                 body = r.json()
                 return "error" not in body
@@ -154,6 +167,7 @@ async def register_feature_session(
     session_id: str,
     feature_name: str,
     action: str,
+    keep_active_sessions: list[str] | None = None,
 ) -> dict:
     """Register a session for a feature (action "start" | "resume") without forcing, and
     return the outcome instead of a bare bool, so callers can tell a conflict apart:
@@ -162,6 +176,7 @@ async def register_feature_session(
     when another live session holds the feature; {"ok": False, "error": "..."} otherwise
     (server error body, non-200, or unreachable server).
     start_feature_session/resume_feature_session keep their original semantics.
+    keep_active_sessions: see _with_keep.
     """
     if action == "start":
         url = f"{MCP_BASE}/api/projects/{_encode(project_dir)}/features/{_encode(feature_name)}/start"
@@ -169,6 +184,7 @@ async def register_feature_session(
     else:
         url = f"{MCP_BASE}/api/projects/{_encode(project_dir)}/sessions/{session_id}/resume"
         payload = {"feature_name": feature_name, "force": False}
+    payload = _with_keep(payload, keep_active_sessions)
     async with httpx.AsyncClient(timeout=5.0) as client:
         try:
             r = await client.post(url, json=payload)

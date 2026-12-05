@@ -331,15 +331,18 @@ def _seed_active(store, pdir, name, sid):
     store.register_session(pdir, sid, name)
 
 
-def _start(c, pdir, name, sid):
-    return c.post(f"/api/projects/{_encode(pdir)}/features/{name}/start",
-                  json={"session_id": sid})
+def _start(c, pdir, name, sid, keep=None):
+    body = {"session_id": sid}
+    if keep is not None:
+        body["keep_active_sessions"] = keep
+    return c.post(f"/api/projects/{_encode(pdir)}/features/{name}/start", json=body)
 
 
 def test_start_does_not_suspend_feature_held_by_other_live_session(client):
     c, store, pdir = client
     _seed_active(store, pdir, "feat-a", "sess-a")
-    assert _start(c, pdir, "feat-b", "sess-b").json()["status"] == "started"
+    r = _start(c, pdir, "feat-b", "sess-b", keep=["sess-a"])
+    assert r.json()["status"] == "started"
     assert store.read_feature(pdir, "feat-a")["status"] == "active"
     assert store.get_active_session_for_feature(pdir, "feat-a") == "sess-a"
     assert store.read_feature(pdir, "feat-b")["status"] == "active"
@@ -368,7 +371,7 @@ def test_resume_does_not_suspend_feature_held_by_other_live_session(client):
         "total_cost_usd": 0.0, "total_input_tokens": 0, "total_output_tokens": 0,
     })
     r = c.post(f"/api/projects/{_encode(pdir)}/sessions/sess-b/resume",
-               json={"feature_name": "feat-b"})
+               json={"feature_name": "feat-b", "keep_active_sessions": ["sess-a"]})
     assert r.status_code == 200
     assert store.read_feature(pdir, "feat-a")["status"] == "active"
     assert store.get_active_session_for_feature(pdir, "feat-a") == "sess-a"
@@ -381,3 +384,48 @@ def test_same_session_switching_features_still_suspends_previous(client):
     _start(c, pdir, "feat-b", "sess-a")
     assert store.read_feature(pdir, "feat-a")["status"] == "suspended"
     assert store.read_feature(pdir, "feat-b")["status"] == "active"
+
+
+# --- C1: without an explicit keep list, other features are suspended (original rule) ---
+
+def test_start_without_keep_list_suspends_feature_of_other_session(client):
+    c, store, pdir = client
+    _seed_active(store, pdir, "feat-a", "sess-a")
+    assert _start(c, pdir, "feat-b", "sess-b").json()["status"] == "started"
+    assert store.read_feature(pdir, "feat-a")["status"] == "suspended"
+    assert store.get_active_session_for_feature(pdir, "feat-a") is None
+
+
+def test_resume_without_keep_list_suspends_feature_of_other_session(client):
+    c, store, pdir = client
+    _seed_active(store, pdir, "feat-a", "sess-a")
+    now = _now_iso()
+    store.write_feature(pdir, "feat-b", {
+        "name": "feat-b", "status": "suspended", "sessions": [], "milestones": [],
+        "started_at": now, "completed_at": None,
+        "total_cost_usd": 0.0, "total_input_tokens": 0, "total_output_tokens": 0,
+    })
+    r = c.post(f"/api/projects/{_encode(pdir)}/sessions/sess-b/resume",
+               json={"feature_name": "feat-b"})
+    assert r.json()["status"] == "resumed"
+    assert store.read_feature(pdir, "feat-a")["status"] == "suspended"
+
+
+def test_plain_thread_switch_on_new_session_suspends_previous_feature(client):
+    """Project-thread /start-feature runs on a NEW session each time."""
+    c, store, pdir = client
+    _start(c, pdir, "feat-a", "sess-1")
+    _start(c, pdir, "feat-b", "sess-2")
+    assert store.read_feature(pdir, "feat-a")["status"] == "suspended"
+    assert store.read_feature(pdir, "feat-b")["status"] == "active"
+    active = [f["name"] for f in store.list_features(pdir) if f["status"] == "active"]
+    assert active == ["feat-b"]
+
+
+def test_keep_list_does_not_protect_unlisted_sessions(client):
+    c, store, pdir = client
+    _seed_active(store, pdir, "feat-a", "sess-a")
+    _seed_active(store, pdir, "feat-c", "sess-c")
+    _start(c, pdir, "feat-b", "sess-b", keep=["sess-a"])
+    assert store.read_feature(pdir, "feat-a")["status"] == "active"
+    assert store.read_feature(pdir, "feat-c")["status"] == "suspended"

@@ -88,11 +88,14 @@ def register_tools(mcp, store: FeatureStore) -> None:
     @mcp.tool()
     def feature_start(
         project_dir: str, session_id: str, name: str,
-        description: str = "", force: bool = False
+        description: str = "", force: bool = False,
+        keep_active_sessions: list[str] | None = None,
     ) -> str:
         """Start a new feature for this session. Auto-completes any feature this session
         already has active. If the named feature is active in another session, returns
-        status='conflict' — pass force=True only after showing the warning to the user."""
+        status='conflict' — pass force=True only after showing the warning to the user.
+        Other active features in the project are suspended, except those whose live
+        session id is listed in keep_active_sessions (opt-in, for concurrent agents)."""
         try:
             pdir = store.ensure_project_dir(project_dir)
         except ValueError as e:
@@ -104,12 +107,7 @@ def register_tools(mcp, store: FeatureStore) -> None:
             _suspend_feature_mcp(store, pdir, existing, session_id)
 
         # Suspend any OTHER active features on this project (single-feature workflow)
-        for _other in store.list_features(pdir):
-            if _other.get("status") == "active" and _other.get("name") != name:
-                # Keep features held by a different live session active
-                _holder = store.get_active_session_for_feature(pdir, _other.get("name"))
-                if _holder is None or _holder == session_id:
-                    _suspend_feature_mcp(store, pdir, _other)
+        _suspend_other_active_features(store, pdir, name, session_id, keep_active_sessions)
 
         # Conflict check
         conflict_sid = store.get_active_session_for_feature(pdir, name)
@@ -143,11 +141,14 @@ def register_tools(mcp, store: FeatureStore) -> None:
 
     @mcp.tool()
     def feature_resume(
-        project_dir: str, session_id: str, feature_name: str, force: bool = False
+        project_dir: str, session_id: str, feature_name: str, force: bool = False,
+        keep_active_sessions: list[str] | None = None,
     ) -> str:
         """Associate this session with an existing feature. If the feature is active in
         another session, returns status='conflict'. Pass force=True only after presenting
-        the warning to the user and confirming they want to proceed."""
+        the warning to the user and confirming they want to proceed.
+        Other active features in the project are suspended, except those whose live
+        session id is listed in keep_active_sessions (opt-in, for concurrent agents)."""
         try:
             pdir = store.ensure_project_dir(project_dir)
         except ValueError as e:
@@ -164,12 +165,7 @@ def register_tools(mcp, store: FeatureStore) -> None:
             _abandon_session(store, pdir, feature_name, conflict_sid)
 
         # Suspend any OTHER active features on this project (single-feature workflow)
-        for _other in store.list_features(pdir):
-            if _other.get("status") == "active" and _other.get("name") != feature_name:
-                # Keep features held by a different live session active
-                _holder = store.get_active_session_for_feature(pdir, _other.get("name"))
-                if _holder is None or _holder == session_id:
-                    _suspend_feature_mcp(store, pdir, _other)
+        _suspend_other_active_features(store, pdir, feature_name, session_id, keep_active_sessions)
 
         now = _now_iso()
         data["status"] = "active"
@@ -348,6 +344,27 @@ def _suspend_feature_mcp(store: FeatureStore, project_dir, feat: dict, only_sess
                 s["status"] = "suspended"
                 store.unregister_session(s["session_id"])
     store.write_feature(project_dir, feat["name"], feat)
+
+
+def _suspend_other_active_features(
+    store: FeatureStore, project_dir, keep_name: str, session_id: str,
+    keep_active_sessions=None,
+) -> None:
+    """Single-feature workflow: suspend every active feature other than keep_name.
+
+    Opt-in exception for concurrent sessions (e.g. the Discord bot's agents): an
+    other feature stays active only if its currently registered live session id
+    is listed in keep_active_sessions (and is not the calling session).
+    """
+    keep = set(keep_active_sessions or [])
+    for other in store.list_features(project_dir):
+        if other.get("status") != "active" or other.get("name") == keep_name:
+            continue
+        if keep:
+            holder = store.get_active_session_for_feature(project_dir, other.get("name"))
+            if holder is not None and holder != session_id and holder in keep:
+                continue
+        _suspend_feature_mcp(store, project_dir, other)
 
 
 def _render_summary(data: dict, summary: str) -> str:

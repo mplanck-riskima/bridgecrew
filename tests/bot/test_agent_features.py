@@ -169,7 +169,8 @@ async def test_start_feature_in_agent_thread_updates_agent_file_only(env):
     assert f"project_dir='{env.project_dir}'" in call["workspace_context"]
     # feature-mcp registration uses the MAIN project dir
     env.mcp.register_feature_session.assert_awaited_with(
-        env.project_dir, f"s-run-{AGENT_A}", "feat-new", "start")
+        env.project_dir, f"s-run-{AGENT_A}", "feat-new", "start",
+        keep_active_sessions=["s-parent"])
     env.mcp.start_feature_session.assert_not_awaited()
 
     agent_state = load_project_state(env.project_dir, AGENT_A)
@@ -501,7 +502,8 @@ async def test_reset_context_command_in_agent_thread_uses_agent_scope(env):
     assert "feat-a" in calls[0]["prompt"] and "feat-p" not in calls[0]["prompt"]
     env.mcp.abandon_feature_sessions.assert_awaited_once_with(env.project_dir, "feat-a")
     env.mcp.register_feature_session.assert_awaited_with(
-        env.project_dir, f"s-run-{AGENT_A}", "feat-a", "resume")
+        env.project_dir, f"s-run-{AGENT_A}", "feat-a", "resume",
+        keep_active_sessions=["s-parent"])
     env.mcp.resume_feature_session.assert_not_awaited()
     project_state = load_project_state(env.project_dir)
     assert project_state["default_session_id"] == "s-parent"
@@ -524,7 +526,8 @@ async def test_reset_context_command_in_project_thread_unchanged(env):
     assert all(Path(c["project_dir"]) == env.project_dir for c in calls)
     env.mcp.abandon_feature_sessions.assert_awaited_once_with(env.project_dir, "feat-p")
     env.mcp.resume_feature_session.assert_awaited_with(
-        env.project_dir, f"s-run-{env.project.thread_id}", "feat-p")
+        env.project_dir, f"s-run-{env.project.thread_id}", "feat-p",
+        keep_active_sessions=["s-old"])  # the agent's live session is kept
     env.mcp.register_feature_session.assert_not_awaited()
     assert load_project_state(env.project_dir, AGENT_A)["default_session_id"] == "s-old"
 
@@ -580,3 +583,57 @@ async def test_register_feature_session_http_error_and_resume_payload(monkeypatc
     assert result["ok"] is False and "500" in result["error"]
     assert "/sessions/sid/resume" in posted[0][0]
     assert posted[0][1] == {"feature_name": "f", "force": False}
+
+
+# ── C1: keep_active_sessions opt-in (other bot scopes' live sessions) ────────
+
+async def test_agent_registration_keeps_other_scopes_sessions_not_its_own(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    agent = _make_agent(env, AGENT_A, "a", session="s-a-old")
+    _make_agent(env, AGENT_B, "b", session="s-b")
+
+    await env.prompt_cog._feature_init_impl(
+        _thread(AGENT_A), env.project_dir, "feat-new", "start", agent=agent)
+
+    call = env.mcp.register_feature_session.await_args
+    keep = call.kwargs["keep_active_sessions"]
+    assert sorted(keep) == ["s-b", "s-parent"]
+    assert "s-a-old" not in keep and f"s-run-{AGENT_A}" not in keep
+
+
+async def test_project_thread_registration_keeps_agent_sessions_only(env):
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"default_session_id": "s-parent", "active_feature_name": "feat-p"}))
+    _make_agent(env, AGENT_A, "a", session="s-a")
+
+    await env.prompt_cog._feature_init_impl(
+        _thread(env.project.thread_id), env.project_dir, "feat-q", "start")
+
+    env.mcp.start_feature_session.assert_awaited_with(
+        env.project_dir, f"s-run-{env.project.thread_id}", "feat-q",
+        keep_active_sessions=["s-a"])
+
+
+async def test_closed_agents_sessions_are_not_kept(env):
+    from core.agents import other_scope_sessions
+    update_project_state(env.project_dir, lambda s: s.__setitem__("default_session_id", "s-parent"))
+    agent = _make_agent(env, AGENT_A, "a", session="s-a")
+    _make_agent(env, AGENT_B, "b", session="s-b")
+    agent.status = "closed"
+    save_agent(env.project_dir, agent)
+    assert other_scope_sessions(env.project_dir, None) == ["s-b"]
+    assert other_scope_sessions(env.project_dir, AGENT_B) == ["s-parent"]
+
+
+@pytest.mark.parametrize("action,key", [("start", "session_id"), ("resume", "feature_name")])
+async def test_mcp_client_sends_keep_list_only_when_given(monkeypatch, tmp_path, action, key):
+    posted = _fake_httpx(monkeypatch, _FakeResp(200, {"status": "started"}))
+    await mcp_client.register_feature_session(tmp_path, "sid", "f", action,
+                                              keep_active_sessions=["s-x"])
+    assert posted[0][1]["keep_active_sessions"] == ["s-x"]
+    fn = mcp_client.start_feature_session if action == "start" else mcp_client.resume_feature_session
+    await fn(tmp_path, "sid", "f", keep_active_sessions=["s-y"])
+    assert posted[1][1]["keep_active_sessions"] == ["s-y"]
+    await fn(tmp_path, "sid", "f")
+    assert "keep_active_sessions" not in posted[2][1]

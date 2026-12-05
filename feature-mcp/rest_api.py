@@ -7,7 +7,10 @@ from pydantic import BaseModel
 from urllib.parse import unquote
 
 from feature_store import FeatureStore, _now_iso
-from mcp_tools import _conflict_response, _abandon_session, _abandon_all_sessions, _render_summary
+from mcp_tools import (
+    _conflict_response, _abandon_session, _abandon_all_sessions, _render_summary,
+    _suspend_other_active_features,
+)
 
 
 class CostPayload(BaseModel):
@@ -23,11 +26,15 @@ class RegisterProjectPayload(BaseModel):
 class StartFeaturePayload(BaseModel):
     session_id: str
     force: bool = False
+    # Opt-in: other active features held by these live sessions are NOT suspended.
+    keep_active_sessions: list[str] = []
 
 
 class ResumeFeaturePayload(BaseModel):
     feature_name: str
     force: bool = False
+    # Opt-in: other active features held by these live sessions are NOT suspended.
+    keep_active_sessions: list[str] = []
 
 
 class CompleteFeaturePayload(BaseModel):
@@ -102,12 +109,8 @@ def create_api_router(store: FeatureStore) -> APIRouter:
             _suspend_feature(store, pdir, existing, session_id)
 
         # Suspend any OTHER active features on this project (single-feature workflow)
-        for _other in store.list_features(pdir):
-            if _other.get("status") == "active" and _other.get("name") != feature_name:
-                # Keep features held by a different live session active
-                _holder = store.get_active_session_for_feature(pdir, _other.get("name"))
-                if _holder is None or _holder == session_id:
-                    _suspend_feature(store, pdir, _other)
+        _suspend_other_active_features(
+            store, pdir, feature_name, session_id, body.keep_active_sessions)
 
         # Conflict check
         conflict_sid = store.get_active_session_for_feature(pdir, feature_name)
@@ -158,12 +161,8 @@ def create_api_router(store: FeatureStore) -> APIRouter:
             _abandon_session(store, pdir, body.feature_name, conflict_sid)
 
         # Suspend any OTHER active features on this project (single-feature workflow)
-        for _other in store.list_features(pdir):
-            if _other.get("status") == "active" and _other.get("name") != body.feature_name:
-                # Keep features held by a different live session active
-                _holder = store.get_active_session_for_feature(pdir, _other.get("name"))
-                if _holder is None or _holder == session_id:
-                    _suspend_feature(store, pdir, _other)
+        _suspend_other_active_features(
+            store, pdir, body.feature_name, session_id, body.keep_active_sessions)
 
         now = _now_iso()
         data["status"] = "active"

@@ -323,7 +323,8 @@ def test_start_does_not_suspend_feature_held_by_other_live_session(mcp_fixture, 
     mcp, store, _ = mcp_fixture
     _seed(store, tmp_project, "feat-a", "sess-a")
     r = json.loads(mcp.call("feature_start", project_dir=str(tmp_project),
-                            session_id="sess-b", name="feat-b"))
+                            session_id="sess-b", name="feat-b",
+                            keep_active_sessions=["sess-a"]))
     assert r["status"] == "started"
     assert store.read_feature(tmp_project, "feat-a")["status"] == "active"
     assert store.get_active_session_for_feature(tmp_project, "feat-a") == "sess-a"
@@ -346,7 +347,8 @@ def test_resume_does_not_suspend_feature_held_by_other_live_session(mcp_fixture,
     data["sessions"] = []
     store.write_feature(tmp_project, "feat-b", data)
     mcp.call("feature_resume", project_dir=str(tmp_project),
-             session_id="sess-b", feature_name="feat-b")
+             session_id="sess-b", feature_name="feat-b",
+             keep_active_sessions=["sess-a"])
     assert store.read_feature(tmp_project, "feat-a")["status"] == "active"
     assert store.get_active_session_for_feature(tmp_project, "feat-a") == "sess-a"
     assert store.read_feature(tmp_project, "feat-b")["status"] == "active"
@@ -356,5 +358,38 @@ def test_same_session_switching_features_still_suspends_previous(mcp_fixture, tm
     mcp, store, _ = mcp_fixture
     mcp.call("feature_start", project_dir=str(tmp_project), session_id="sess-a", name="feat-a")
     mcp.call("feature_start", project_dir=str(tmp_project), session_id="sess-a", name="feat-b")
+    assert store.read_feature(tmp_project, "feat-a")["status"] == "suspended"
+    assert store.read_feature(tmp_project, "feat-b")["status"] == "active"
+
+
+# --- C1: without an explicit keep list, other features are suspended (original rule) ---
+
+def test_start_without_keep_list_suspends_feature_of_other_session(mcp_fixture, tmp_project):
+    mcp, store, _ = mcp_fixture
+    _seed(store, tmp_project, "feat-a", "sess-a")
+    r = json.loads(mcp.call("feature_start", project_dir=str(tmp_project),
+                            session_id="sess-b", name="feat-b"))
+    assert r["status"] == "started"
+    assert store.read_feature(tmp_project, "feat-a")["status"] == "suspended"
+    assert store.get_active_session_for_feature(tmp_project, "feat-a") is None
+
+
+def test_resume_without_keep_list_suspends_feature_of_other_session(mcp_fixture, tmp_project):
+    mcp, store, _ = mcp_fixture
+    _seed(store, tmp_project, "feat-a", "sess-a")
+    data = _active_feature("feat-b", "old")
+    data["status"] = "suspended"
+    data["sessions"] = []
+    store.write_feature(tmp_project, "feat-b", data)
+    r = json.loads(mcp.call("feature_resume", project_dir=str(tmp_project),
+                            session_id="sess-b", feature_name="feat-b"))
+    assert r["status"] == "resumed"
+    assert store.read_feature(tmp_project, "feat-a")["status"] == "suspended"
+
+
+def test_cli_switch_on_new_session_suspends_previous_feature(mcp_fixture, tmp_project):
+    mcp, store, _ = mcp_fixture
+    mcp.call("feature_start", project_dir=str(tmp_project), session_id="sess-1", name="feat-a")
+    mcp.call("feature_start", project_dir=str(tmp_project), session_id="sess-2", name="feat-b")
     assert store.read_feature(tmp_project, "feat-a")["status"] == "suspended"
     assert store.read_feature(tmp_project, "feat-b")["status"] == "active"

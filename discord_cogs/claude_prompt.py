@@ -7,7 +7,7 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
-from core.agents import agent_feature_refusal, sync_agent_record
+from core.agents import agent_feature_refusal, keep_sessions_kwargs, sync_agent_record
 from core.discord_streamer import DiscordStreamer
 from core.state import update_project_state
 from core.usage_tracker import fmt_time_until
@@ -423,7 +423,8 @@ class ClaudePromptCog(commands.Cog):
         overwrote it) and return False; the caller must then not bind the feature.
         """
         from core.mcp_client import register_feature_session as _register
-        result = await _register(project_dir, session_id, feature_name, action)
+        result = await _register(project_dir, session_id, feature_name, action,
+                                 **keep_sessions_kwargs(project_dir, agent.thread_id))
         if result.get("ok"):
             return True
 
@@ -846,7 +847,8 @@ class ClaudePromptCog(commands.Cog):
                     # and cost tracking posts to the right session.
                     if feature and event.session_id and event.session_id != session_id:
                         from core.mcp_client import resume_feature_session as _re_reg
-                        asyncio.create_task(_re_reg(project_dir, event.session_id, feature.name))
+                        asyncio.create_task(_re_reg(project_dir, event.session_id, feature.name,
+                                                    **keep_sessions_kwargs(project_dir, agent_id)))
 
                     # Show context health and cost footer
                     if event.input_tokens is not None:
@@ -1239,9 +1241,11 @@ class ClaudePromptCog(commands.Cog):
                         channel, project_dir, agent, last_sid, feature_name, action, prev_session_id):
                     return
             elif action == "start":
-                await _start_fs(project_dir, last_sid, feature_name)
+                await _start_fs(project_dir, last_sid, feature_name,
+                                **keep_sessions_kwargs(project_dir, None))
             else:
-                await _resume_fs(project_dir, last_sid, feature_name)
+                await _resume_fs(project_dir, last_sid, feature_name,
+                                 **keep_sessions_kwargs(project_dir, None))
             # Update state so active_feature_name always reflects the current feature
             from core.state import update_project_state as _ups_init
             def _apply_init(s: dict) -> None:
@@ -1577,7 +1581,8 @@ class ClaudePromptCog(commands.Cog):
                     await self._register_agent_session(
                         channel, project_dir, agent, last_sid, feature_name, "resume", None)
                 else:
-                    await _resume_fs(project_dir, last_sid, feature_name)
+                    await _resume_fs(project_dir, last_sid, feature_name,
+                                     **keep_sessions_kwargs(project_dir, None))
 
         elif feature_name:
             # Feature active but no existing session — fresh resume
@@ -1689,7 +1694,8 @@ class ClaudePromptCog(commands.Cog):
             # Register the fresh session's real CLI UUID with the MCP server
             if last_sid_2:
                 from core.mcp_client import resume_feature_session as _resume_fs
-                await _resume_fs(project_dir, last_sid_2, feature_name)
+                await _resume_fs(project_dir, last_sid_2, feature_name,
+                                 **keep_sessions_kwargs(project_dir, None))
 
             await self._worker(thread_id)
 
@@ -2148,9 +2154,11 @@ class ClaudePromptCog(commands.Cog):
                     update_project_state(project_dir, _unbind, agent_id=agent_id)
                     self._sync_agent(agent_id, feature_name=_agent_feature_before)
             elif _reg_action == "start":
-                await _start_fs(project_dir, last_session_id, feature.name)
+                await _start_fs(project_dir, last_session_id, feature.name,
+                                **keep_sessions_kwargs(project_dir, None))
             else:
-                await _resume_fs(project_dir, last_session_id, feature.name)
+                await _resume_fs(project_dir, last_session_id, feature.name,
+                                 **keep_sessions_kwargs(project_dir, None))
 
         # Report Claude's response to the activity feed (fire-and-forget)
         if bridgecrew_project_id and response_text:

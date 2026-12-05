@@ -5,7 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 from pathlib import Path
 
-from core.agents import agent_feature_refusal, feature_holders, load_agents
+from core.agents import agent_feature_refusal, feature_holders, keep_sessions_kwargs, load_agents
 from core.bridgecrew_client import report_feature_completed, report_feature_started
 from core.state import load_project_state, update_project_state
 from discord_cogs import captains_only
@@ -587,7 +587,8 @@ class SuspendedFeatureSelect(discord.ui.Select):
         )
 
         from core.mcp_client import resume_feature_session as _resume
-        ok = await _resume(self.project_dir, session_id, name)
+        ok = await _resume(self.project_dir, session_id, name,
+                           **keep_sessions_kwargs(self.project_dir, None))
         if not ok:
             await interaction.followup.send(
                 f"Failed to re-activate `{name}` in the session store. Try `/abandon-feature-sessions` first.",
@@ -645,7 +646,8 @@ class CompleteAllSuspendedView(discord.ui.View):
             session_id = (last_suspended or {}).get("session_id") or feat_data.get("session_id")
             if not session_id:
                 continue
-            ok = await _resume(self.project_dir, session_id, name)
+            ok = await _resume(self.project_dir, session_id, name,
+                               **keep_sessions_kwargs(self.project_dir, None))
             if ok and prompt_cog:
                 await prompt_cog.enqueue_feature_complete(
                     interaction.channel, self.project_dir, name, session_id,

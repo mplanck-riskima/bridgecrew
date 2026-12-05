@@ -59,6 +59,36 @@ def sync_agent_record(state: dict, **fields) -> None:
 PROJECT_THREAD_LABEL = "the project thread"
 
 
+def other_scope_sessions(project_dir: Path, agent_id: int | None) -> list[str]:
+    """Live session ids of the bot scopes OTHER than the caller, for feature-mcp's
+    keep_active_sessions opt-in (features they hold are not auto-suspended).
+
+    agent_id: the calling agent's thread id, or None for the project thread. Includes the
+    default_session_id of every other active agent, plus the project thread's when the
+    caller is an agent - never the caller's own (previous or current) session, so the
+    caller's own previous feature is still suspended on a switch. Empty for plain projects.
+    """
+    sids: list[str] = []
+    for agent in load_agents(project_dir):
+        if agent.status != "active" or agent.thread_id == agent_id:
+            continue
+        sid = load_project_state(project_dir, agent.thread_id).get("default_session_id")
+        if sid and sid not in sids:
+            sids.append(sid)
+    if agent_id is not None:
+        sid = load_project_state(project_dir).get("default_session_id")
+        if sid and sid not in sids:
+            sids.append(sid)
+    return sids
+
+
+def keep_sessions_kwargs(project_dir: Path, agent_id: int | None) -> dict:
+    """{"keep_active_sessions": [...]} for mcp_client start/resume/register calls, or {} when
+    there is nothing to keep (plain projects: calls stay exactly as before)."""
+    sids = other_scope_sessions(project_dir, agent_id)
+    return {"keep_active_sessions": sids} if sids else {}
+
+
 async def feature_holders(
     project_dir: Path,
     exclude_agent_id: int | None = None,
