@@ -77,6 +77,16 @@ def delete_branch(project_dir: Path, branch: str) -> None:
         raise WorktreeError(r.stderr.strip())
 
 
+def branch_has_new_commits(project_dir: Path, branch: str, base: str) -> bool:
+    """True if branch has commits not on base (or that can't be determined - keep it then)."""
+    if not base or base.startswith("-"):
+        return True
+    r = _git(project_dir, "rev-list", "--count", f"{base}..{branch}", "--")
+    if r.returncode != 0:
+        return True
+    return r.stdout.strip() != "0"
+
+
 def is_dirty(worktree: Path) -> bool:
     if not Path(worktree).is_dir():
         raise WorktreeError(f"Worktree directory missing: {worktree}")

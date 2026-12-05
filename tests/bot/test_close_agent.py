@@ -371,3 +371,31 @@ async def test_close_reports_failed_lock_release(env, fake_mcp):
 
     assert await env.cog.close_agent(agent) == "closed"
     assert "/abandon-feature-sessions" in _sent(env.thread.send)
+
+
+# ── I4: spawn rollback after a failed feature init ───────────────────────────
+
+async def test_spawn_init_failed_removes_worktree_and_fresh_branch(env, fake_mcp):
+    agent = _register(env, worktree_agent=True)
+    _write_feature(env.project_dir, "worker", "active")
+
+    await env.cog.spawn_init_failed(agent, "worker")
+
+    assert not Path(agent.worktree).exists()
+    assert not worktree.branch_exists(env.project_dir, "agent/worker")
+    assert env.pm.get_agent_by_thread(AGENT_THREAD) is None
+    fake_mcp.abandon_feature_sessions.assert_not_awaited()
+    assert "worker" in _sent(env.threads[PROJECT_THREAD].send)
+
+
+async def test_spawn_init_failed_keeps_branch_with_commits(env, fake_mcp):
+    agent = _register(env, worktree_agent=True)
+    wt = Path(agent.worktree)
+    (wt / "b.txt").write_text("work")
+    _git(wt, "add", "b.txt")
+    _git(wt, "commit", "-m", "work")
+
+    await env.cog.spawn_init_failed(agent, "worker")
+
+    assert not wt.exists()
+    assert worktree.branch_exists(env.project_dir, "agent/worker")

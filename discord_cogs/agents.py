@@ -15,6 +15,7 @@ from core.state import load_project_state, update_project_state
 from core.worktree import (
     WorktreeError,
     branch_exists,
+    branch_has_new_commits,
     create_worktree,
     current_branch,
     delete_branch,
@@ -261,7 +262,8 @@ class AgentCog(commands.Cog):
 
             step = f"{'resuming' if exists else 'starting'} feature `{feature_name}`"
             undo.append(("clear agent queue", lambda: self._drop_queue(prompt_cog, thread.id)))
-            await prompt_cog.enqueue_feature_init(thread, project_dir, feature_name, action, agent=agent)
+            await prompt_cog.enqueue_feature_init(thread, project_dir, feature_name, action, agent=agent,
+                                                  spawn=True)
         except asyncio.CancelledError:
             # Cancelled mid-spawn (e.g. shutdown): still undo what was created, then propagate.
             log.warning("/spawn-agent %s cancelled while %s; rolling back", agent_name, step)
@@ -386,7 +388,44 @@ class AgentCog(commands.Cog):
         return (f"Feature `{name}` was not completed (left {feat.get('status', 'as is')}); this agent's "
                 f"feature-mcp session lock was released so it can be resumed elsewhere.")
 
-    async def close_agent(self, agent: Agent, *, project_archived: bool = False) -> str:
+    async def spawn_init_failed(self, agent: Agent, feature_name: str) -> None:
+        """The feature start/resume queued by /spawn-agent failed (refused, conflict, feature-mcp
+        error; the reason was posted in the agent thread): roll the new agent back.
+
+        Closes it (stops work, removes its clean worktree, archives the thread, closes the
+        record) without touching feature-mcp locks (it never held one), deletes the agent
+        branch this spawn created if it has no new commits, and says why in the project thread.
+        """
+        pm = self.bot.project_manager
+        project_dir = pm.workspace / agent.project
+        result = await self.close_agent(agent, release_feature=False)
+        notes = []
+        if agent.branch:
+            branch_gone = False
+            if result == "closed" and not (agent.worktree and Path(agent.worktree).exists()):
+                try:
+                    if not await asyncio.to_thread(branch_has_new_commits, project_dir, agent.branch,
+                                                   agent.base_branch or ""):
+                        await asyncio.to_thread(delete_branch, project_dir, agent.branch)
+                        branch_gone = True
+                except WorktreeError as e:
+                    log.warning("Keeping branch %s of rolled-back agent %s: %s", agent.branch, agent.name, e)
+            notes.append(f"branch `{agent.branch}` deleted" if branch_gone
+                         else f"branch `{agent.branch}` kept")
+        if result != "closed":
+            notes.append(f"its worktree `{agent.worktree}` was kept (uncommitted changes) - run "
+                         f"`/close-agent` in the agent thread once it is clean")
+        project = next((p for p in pm.projects.values() if p.name == agent.project), None)
+        project_thread = await self._project_thread(project, None) if project is not None else None
+        await self._post(
+            project_thread,
+            f"**Agent `{agent.name}` was rolled back:** starting feature `{feature_name}` failed "
+            f"(see <#{agent.thread_id}> for the reason). The agent was closed"
+            + (f"; {'; '.join(notes)}." if notes else "."),
+        )
+
+    async def close_agent(self, agent: Agent, *, project_archived: bool = False,
+                          release_feature: bool = True) -> str:
         """Close an agent: stop its work, remove its clean worktree, archive its thread.
 
         Returns "closed", or "kept-dirty" when its worktree has uncommitted changes (or
@@ -401,9 +440,9 @@ class AgentCog(commands.Cog):
         """
         lock = self._close_locks.setdefault(agent.thread_id, asyncio.Lock())
         async with lock:
-            return await self._close_agent(agent, project_archived)
+            return await self._close_agent(agent, project_archived, release_feature)
 
-    async def _close_agent(self, agent: Agent, project_archived: bool) -> str:
+    async def _close_agent(self, agent: Agent, project_archived: bool, release_feature: bool = True) -> str:
         pm = self.bot.project_manager
         current = pm.get_agent_by_thread(agent.thread_id)
         if current is None or current.status != "active":
@@ -439,7 +478,8 @@ class AgentCog(commands.Cog):
             return "kept-dirty"
 
         pm.close_agent_record(agent.thread_id)
-        feature_note = await self._release_feature_lock(agent, pm.workspace / agent.project)
+        feature_note = (await self._release_feature_lock(agent, pm.workspace / agent.project)
+                        if release_feature else None)
 
         lines = [f"**Agent `{agent.name}` closed.**"]
         if project_archived:

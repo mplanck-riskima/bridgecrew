@@ -236,6 +236,7 @@ class QueuedFeatureOp:
     cancelled: bool = False
     queue_message: object = None  # the queued notification message
     agent: Agent | None = None  # set when the op runs in an agent thread (agent scope)
+    spawn: bool = False  # the initial feature init queued by /spawn-agent (rolled back on failure)
 
 
 class CancelQueuedView(discord.ui.View):
@@ -1181,11 +1182,13 @@ class ClaudePromptCog(commands.Cog):
         subdir: str | None = None,
         session_id: str | None = None,
         agent: Agent | None = None,
-    ) -> None:
+    ) -> bool:
         """Core logic for starting/resuming a feature session (no queue management).
 
         agent: run in that agent's scope (its state file, its cwd). feature-mcp calls
         always use the main project_dir. Refuses if another session holds the feature.
+        Returns True when the feature was bound (False: refused, registration refused,
+        or the run produced no session).
         """
         thread_id = channel.id
         agent_id = agent.thread_id if agent is not None else None
@@ -1193,7 +1196,7 @@ class ClaudePromptCog(commands.Cog):
         refusal = await agent_feature_refusal(project_dir, feature_name, agent)
         if refusal:
             await channel.send(refusal)
-            return
+            return False
         workspace_context = self._build_project_context(include_paths=True)
         prev_session_id = None
         if agent is not None:
@@ -1239,7 +1242,7 @@ class ClaudePromptCog(commands.Cog):
                 # Agents never bind to a feature feature-mcp refused (e.g. held by a CLI session)
                 if not await self._register_agent_session(
                         channel, project_dir, agent, last_sid, feature_name, action, prev_session_id):
-                    return
+                    return False
             elif action == "start":
                 await _start_fs(project_dir, last_sid, feature_name,
                                 **keep_sessions_kwargs(project_dir, None))
@@ -1274,6 +1277,8 @@ class ClaudePromptCog(commands.Cog):
                             feature_id=_composite_id,
                         ),
                     )
+            return True
+        return False
 
     async def _feature_complete_impl(
         self,
@@ -1378,11 +1383,24 @@ class ClaudePromptCog(commands.Cog):
         self._agent_close_tasks.add(task)
         task.add_done_callback(self._agent_close_tasks.discard)
 
+    def _schedule_spawn_rollback(self, agent: Agent, feature_name: str) -> None:
+        """The feature init queued by /spawn-agent failed: close the just-spawned agent
+        (seam: AgentCog.spawn_init_failed), in its own task like _schedule_agent_close."""
+        agent_cog = self.bot.cogs.get("AgentCog")
+        rollback = getattr(agent_cog, "spawn_init_failed", None) if agent_cog is not None else None
+        if rollback is None:
+            return
+        task = asyncio.create_task(rollback(agent, feature_name))
+        self._agent_close_tasks.add(task)
+        task.add_done_callback(self._agent_close_tasks.discard)
+
     async def _process_feature_op(self, op: QueuedFeatureOp) -> None:
         """Dispatch a queued feature op to the appropriate impl method."""
         if op.op_type == "start_init":
-            await self._feature_init_impl(op.channel, op.project_dir, op.feature_name, op.action, op.subdir,
-                                          op.session_id, agent=op.agent)
+            ok = await self._feature_init_impl(op.channel, op.project_dir, op.feature_name, op.action,
+                                               op.subdir, op.session_id, agent=op.agent)
+            if not ok and op.spawn and op.agent is not None:
+                self._schedule_spawn_rollback(op.agent, op.feature_name)
         elif op.op_type == "complete":
             await self._feature_complete_impl(op.channel, op.project_dir, op.feature_name, op.session_id,
                                               agent=op.agent)
@@ -1434,8 +1452,13 @@ class ClaudePromptCog(commands.Cog):
         subdir: str | None = None,
         session_id: str | None = None,
         agent: Agent | None = None,
+        spawn: bool = False,
     ) -> bool:
-        """Queue or immediately start a feature init/resume op. Returns True if queued."""
+        """Queue or immediately start a feature init/resume op. Returns True if queued.
+
+        spawn: this is the agent's initial feature init from /spawn-agent; if it fails,
+        the just-spawned agent is closed again (AgentCog.spawn_init_failed).
+        """
         op = QueuedFeatureOp(
             op_type="start_init",
             channel=channel,
@@ -1445,6 +1468,7 @@ class ClaudePromptCog(commands.Cog):
             subdir=subdir,
             session_id=session_id,
             agent=agent,
+            spawn=spawn,
         )
         return await self._enqueue_feature_op(op)
 

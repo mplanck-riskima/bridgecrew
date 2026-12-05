@@ -730,3 +730,63 @@ async def test_repair_project_still_flags_strays_but_never_offers_agent_features
     view = call.kwargs["view"]
     options = [o.value for item in view.children for o in getattr(item, "options", [])]
     assert "feat-a" not in options
+
+
+# ── I4: a failed spawn-time feature init rolls the new agent back ────────────
+
+def _with_agent_cog(env):
+    import discord_cogs.agents as agents_mod
+    threads = {env.project.thread_id: _thread(env.project.thread_id), AGENT_A: _thread(AGENT_A)}
+    env.bot.get_channel = lambda tid: threads.get(tid)
+    agent_cog = agents_mod.AgentCog(env.bot)
+    env.bot.cogs["AgentCog"] = agent_cog
+    return threads
+
+
+async def _settle(env):
+    await _drain(env.prompt_cog)
+    for _ in range(3):
+        tasks = list(env.prompt_cog._agent_close_tasks)
+        if tasks:
+            await asyncio.wait(tasks, timeout=5)
+        await asyncio.sleep(0)
+
+
+async def test_failed_spawn_feature_init_closes_the_new_agent(env):
+    threads = _with_agent_cog(env)
+    agent = _make_agent(env, AGENT_A, "a")
+    env.mcp.register_feature_session.return_value = {"ok": False, "error": "feature-mcp unreachable"}
+
+    await env.prompt_cog.enqueue_feature_init(
+        threads[AGENT_A], env.project_dir, "feat-new", "start", agent=agent, spawn=True)
+    await _settle(env)
+
+    assert env.bot.project_manager.get_agent_by_thread(AGENT_A) is None
+    assert agent.status == "closed"
+    assert "closed" in _sent_text(threads[AGENT_A].send)  # close note in the agent thread
+    note = _sent_text(threads[env.project.thread_id].send)
+    assert "`a`" in note and "feat-new" in note
+    env.mcp.abandon_feature_sessions.assert_not_awaited()  # never release someone else's lock
+
+
+async def test_failed_non_spawn_feature_init_keeps_the_agent(env):
+    threads = _with_agent_cog(env)
+    agent = _make_agent(env, AGENT_A, "a")
+    env.mcp.register_feature_session.return_value = {"ok": False, "error": "feature-mcp unreachable"}
+
+    await env.prompt_cog.enqueue_feature_init(
+        threads[AGENT_A], env.project_dir, "feat-new", "start", agent=agent)
+    await _settle(env)
+
+    assert env.bot.project_manager.get_agent_by_thread(AGENT_A) is not None
+
+
+async def test_successful_spawn_feature_init_keeps_the_agent(env):
+    threads = _with_agent_cog(env)
+    agent = _make_agent(env, AGENT_A, "a")
+
+    await env.prompt_cog.enqueue_feature_init(
+        threads[AGENT_A], env.project_dir, "feat-a", "resume", agent=agent, spawn=True)
+    await _settle(env)
+
+    assert env.bot.project_manager.get_agent_by_thread(AGENT_A) is not None
