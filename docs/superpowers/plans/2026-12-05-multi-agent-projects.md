@@ -142,6 +142,23 @@ Behavior-neutral refactor; no agent code yet.
 - [ ] **Step 4: Run** `pytest tests/bot -v` → PASS.
 - [ ] **Step 5: Commit** `feat(agents): feature commands operate on agent scope`.
 
+### Task 7b: feature-mcp must not suspend features held by other live sessions
+
+Added during execution (plan defect found in Task 7): `feature-mcp/rest_api.py` (start ~L102-107, resume ~L159-160) and `feature-mcp/mcp_tools.py` (~L104-109, ~L166) suspend EVERY other active feature in the project on start/resume ("single-feature workflow"), so one agent starting a feature would suspend all other agents' features.
+
+**Files:**
+- Modify: `feature-mcp/rest_api.py`, `feature-mcp/mcp_tools.py`
+- Test: `feature-mcp/tests/test_rest_api.py`, `feature-mcp/tests/test_tools.py`
+
+**Interfaces:**
+- Produces: in start and resume (both REST and MCP tool paths), an OTHER active feature is suspended only when `store.get_active_session_for_feature(pdir, other_name)` is `None` or equals the calling `session_id`. A different live session's feature stays active. The existing "suspend the feature already active for this session" step is unchanged. No data-model change.
+
+- [ ] **Step 1: Write failing tests** (REST and tool paths): `test_start_does_not_suspend_feature_held_by_other_live_session` (session A on feat-a, session B starts feat-b; feat-a stays active and A's session stays registered); `test_start_still_suspends_orphaned_active_feature` (feat-a active with no live session is suspended as today); `test_resume_does_not_suspend_feature_held_by_other_live_session`; `test_same_session_switching_features_still_suspends_previous`.
+- [ ] **Step 2: Run** `cd feature-mcp && ../venv/Scripts/python -m pytest -q` (venv of the main checkout, or whichever venv runs the existing feature-mcp tests) -> new tests FAIL.
+- [ ] **Step 3: Implement** the condition in the four loops; share it via one helper if both modules can import it, otherwise a small local function per module.
+- [ ] **Step 4: Run** the full feature-mcp test suite and `pytest tests/bot -q` from the repo root -> PASS.
+- [ ] **Step 5: Commit** `fix(feature-mcp): keep features held by other live sessions active`.
+
 ### Task 8: `/spawn-agent`
 
 **Files:**
