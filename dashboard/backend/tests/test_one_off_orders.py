@@ -311,3 +311,58 @@ def test_enable_missed_one_off_requires_future_run_at(client, mongo):
     assert client.put(f"/api/orders/{oid}", json={"enabled": True}, headers=H).status_code == 422
     r = client.put(f"/api/orders/{oid}", json={"enabled": True, "run_at": _future()}, headers=H)
     assert r.status_code == 200 and r.json()["last_status"] == "unknown"
+
+
+# --- order-type conversion (final review fixes 1 & 2) ------------------------
+
+def test_put_cron_to_one_off_resets_run_history_and_schedules(client, mongo):
+    from app.scheduler import reload_schedules
+
+    yesterday = datetime.now(UTC) - timedelta(days=1)
+    oid = _insert(mongo, cron_expr="0 9 * * *", last_run=yesterday, last_status="dispatched")
+    r = client.put(f"/api/orders/{oid}", json={"cron_expr": "", "run_at": _future(), "enabled": True}, headers=H)
+    assert r.status_code == 200
+    doc = mongo["scheduled_tasks"].find_one({"_id": oid})
+    assert doc["last_run"] is None
+    assert not doc.get("completed_at")
+    assert doc["enabled"] is True
+    assert doc["last_status"] == "unknown"
+    reload_schedules()
+    assert str(oid) in _job_ids()
+    assert mongo["scheduled_tasks"].find_one({"_id": oid})["enabled"] is True
+
+
+def test_put_changed_run_at_on_pending_one_off_resets_last_run(client, mongo):
+    oid = _insert(mongo, run_at=datetime.now(UTC) + timedelta(hours=1),
+                  last_run=datetime.now(UTC) - timedelta(days=2), last_status="dispatched")
+    r = client.put(f"/api/orders/{oid}", json={"run_at": _future(5)}, headers=H)
+    assert r.status_code == 200
+    j = r.json()
+    assert j["last_run"] is None and j["last_status"] == "unknown" and j["completed_at"] is None
+    assert str(oid) in _job_ids()
+
+
+@pytest.mark.parametrize("status", ["dispatched", "missed", "superseded"])
+def test_put_completed_one_off_to_recurring_then_enable(client, mongo, status):
+    past = datetime.now(UTC) - timedelta(days=1)
+    oid = _insert(mongo, run_at=past, enabled=False, completed_at=past, last_run=past, last_status=status)
+    r = client.put(f"/api/orders/{oid}", json={"cron_expr": "0 9 * * *", "run_at": ""}, headers=H)
+    assert r.status_code == 200
+    assert r.json()["completed_at"] is None
+    r = client.put(f"/api/orders/{oid}", json={"enabled": True}, headers=H)
+    assert r.status_code == 200
+    j = r.json()
+    assert j["enabled"] is True and j["completed_at"] is None
+    assert j["last_run"] is not None  # recurring keeps its run history
+    expected = "unknown" if status in ("missed", "superseded") else status
+    assert j["last_status"] == expected
+    assert str(oid) in _job_ids()
+
+
+def test_put_enable_with_cron_conversion_in_one_request(client, mongo):
+    past = datetime.now(UTC) - timedelta(days=1)
+    oid = _insert(mongo, run_at=past, enabled=False, completed_at=past, last_status="missed")
+    r = client.put(f"/api/orders/{oid}", json={"cron_expr": "0 9 * * *", "run_at": "", "enabled": True}, headers=H)
+    assert r.status_code == 200
+    j = r.json()
+    assert j["enabled"] is True and j["completed_at"] is None and j["last_status"] == "unknown"

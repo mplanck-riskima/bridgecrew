@@ -44,8 +44,10 @@ What the work agent is told: the ticket id, the cleaned title, a cleaned excerpt
 - Scheduler: enabled one-offs get a `DateTrigger` (`misfire_grace_time=3600`) rebuilt from MongoDB by `reload_schedules()`, so they survive restarts. One-offs more than 1 hour past with no `last_run` are marked MISSED (`last_status="missed"`, disabled) at reload.
 - Completion: logic in `_run_task` (shared by scheduler, `/trigger`, and immediate `/work`). The order is claimed (disabled, `completed_at` set) before it is dispatched, giving at-most-once semantics. Any run, even a failed or skipped dispatch, completes the order; there is no automatic retry. A crash between claim and post drops that run. Completed orders are kept as history so `[order-id]` self-cancel still resolves. States: DONE, MISSED, SUPERSEDED.
 - Re-enabling a completed one-off via PUT requires a new future `run_at` (else 422 "set a new run_at"); this clears `completed_at` and resets `last_status`.
+- Any PUT that leaves the order one-time with a new or changed `run_at` (including converting a recurring order to one-time) resets `last_run`, `completed_at` and `last_status="unknown"`, so a recurring order's run history cannot make the scheduler treat the new one-off as already run.
+- When the merged order is recurring, PUT clears `completed_at` and resets a `missed`/`superseded` `last_status` to `unknown` (`last_run` is kept), so a finished one-off converted to recurring can be enabled normally. The re-enable guard applies only to one-offs.
 - `POST /orders/{id}/trigger` still runs a one-off manually and leaves it disabled.
-- Orders page: Recurring/One-time toggle; One-time uses a `datetime-local` input labelled Pacific; cron validation applies only to Recurring; the list shows the run time and DONE/MISSED badges.
+- Orders page: Recurring/One-time toggle; One-time uses a `datetime-local` input labelled Pacific; cron validation applies only to Recurring; the list shows the run time and DONE/MISSED/SUPERSEDED badges (one-time orders only; recurring orders show ENABLED/DISABLED).
 
 ## MCP tools (`orders_mcp_server.py`)
 

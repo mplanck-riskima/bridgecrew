@@ -390,7 +390,7 @@ export default function Orders() {
                   <span className="text-xs font-mono font-bold tracking-widest text-lcars-cyan">ONE-TIME</span>
                 )}
                 {(() => {
-                  const [label, cls] = s.completed_at
+                  const [label, cls] = isOnce(s) && s.completed_at
                     ? ["DONE", "text-lcars-green"]
                     : isOnce(s) && s.last_status === "missed"
                     ? ["MISSED", "text-lcars-red"]

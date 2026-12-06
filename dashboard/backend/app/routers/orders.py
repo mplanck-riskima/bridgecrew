@@ -122,6 +122,7 @@ async def update_order(order_id: str, body: OrderUpdate) -> dict:
     now = datetime.now(UTC)
 
     new_run_at = None
+    run_at_changed = False
     if "run_at" in patch:
         raw = patch["run_at"].strip()
         if raw:
@@ -130,6 +131,7 @@ async def update_order(order_id: str, body: OrderUpdate) -> dict:
             unchanged = old_run_at is not None and abs(new_run_at - old_run_at) < timedelta(milliseconds=1)
             if not unchanged and new_run_at < now - timedelta(seconds=60):
                 raise HTTPException(status_code=422, detail="run_at is in the past")
+            run_at_changed = not unchanged
         updates["run_at"] = new_run_at
     if "cron_expr" in patch:
         updates["cron_expr"] = patch["cron_expr"].strip()
@@ -138,12 +140,23 @@ async def update_order(order_id: str, body: OrderUpdate) -> dict:
     if bool((merged.get("cron_expr") or "").strip()) == bool(merged.get("run_at")):
         raise HTTPException(status_code=422, detail="Exactly one of cron_expr or run_at must be set")
 
-    if patch.get("enabled") is True and (existing.get("completed_at") or existing.get("last_status") == "missed"):
-        if new_run_at is None or new_run_at <= now:
-            raise HTTPException(status_code=422, detail="Order already completed or missed: set a new run_at in the future to re-enable")
+    if is_one_off(merged):
+        if patch.get("enabled") is True and (existing.get("completed_at") or existing.get("last_status") == "missed"):
+            if new_run_at is None or new_run_at <= now:
+                raise HTTPException(status_code=422, detail="Order already completed or missed: set a new run_at in the future to re-enable")
+        if run_at_changed:
+            # A new (or first) run time starts a fresh one-time run: drop any prior run
+            # history so reload_schedules() doesn't treat it as already ran
+            # (covers converting a recurring order that has a last_run).
+            updates["completed_at"] = None
+            updates["last_status"] = "unknown"
+            updates["last_run"] = None
+    else:
+        # Recurring orders never complete: drop one-off completion state (e.g. after
+        # converting a finished one-time order to recurring). Keep last_run.
         updates["completed_at"] = None
-        updates["last_status"] = "unknown"
-        updates["last_run"] = None
+        if merged.get("last_status") in ("missed", "superseded"):
+            updates["last_status"] = "unknown"
 
     orders_col().update_one({"_id": oid}, {"$set": updates})
     doc = orders_col().find_one({"_id": oid})
