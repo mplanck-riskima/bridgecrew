@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 
 from core.agents import agent_feature_refusal, keep_sessions_kwargs, session_feature_kwargs, sync_agent_record
+from core.state import BOT_DIR
 from core.discord_streamer import DiscordStreamer
 from core.state import update_project_state
 from core.usage_tracker import fmt_time_until
@@ -1858,7 +1859,7 @@ class ClaudePromptCog(commands.Cog):
 
         # Main channel queries run against the bot's own project directory
         if project is None:
-            project_dir = Path(__file__).resolve().parent.parent
+            project_dir = BOT_DIR
         else:
             project_dir = self.bot.project_manager.get_project_dir(project)
 
@@ -1880,6 +1881,9 @@ class ClaudePromptCog(commands.Cog):
         scope_state = load_project_state(project_dir, agent_id) if agent_id is not None else state
         default_session_id = scope_state.get("default_session_id")
         preferred_model = scope_state.get("preferred_model")
+        if project is None:
+            # Main channel's own choice; until set, it follows the bot repo's project model
+            preferred_model = state.get("main_channel_model") or preferred_model
 
         # Get active feature for this Discord session by matching the last known session_id
         _feature_needs_mcp_registration = False

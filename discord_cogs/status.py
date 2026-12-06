@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from discord_cogs import captains_only
+from core.state import BOT_DIR
 from core.usage_tracker import get_usage_summary, get_rate_limits, probe_rate_limits, rate_limits_stale, RateLimits, fmt_reset, fmt_time_until  # noqa: F401
 
 _MODELS: list[tuple[str, str]] = [
@@ -268,12 +269,20 @@ class StatusCog(commands.Cog):
 
 
     @captains_only()
-    @app_commands.command(name="model", description="Set the Claude model for this project")
+    @app_commands.command(name="model", description="Set the Claude model for this project or the main channel")
     @app_commands.describe(model="Model to use (start typing to search)")
     async def set_model(self, interaction: discord.Interaction, model: str) -> None:
         channel = interaction.channel
         if not isinstance(channel, discord.Thread):
-            await interaction.response.send_message("Use this in a project thread.", ephemeral=True)
+            if channel.id != self.bot.project_manager.channel_id:
+                await interaction.response.send_message(
+                    "Use this in a project thread or the main channel.", ephemeral=True)
+                return
+            # The main channel runs from the bot's own repo, so it needs its own key
+            # to differ from the bridgecrew project thread's model
+            from core.state import update_project_state
+            update_project_state(BOT_DIR, lambda s: s.__setitem__("main_channel_model", model))
+            await interaction.response.send_message(f"Model set to `{model}` for the main channel.")
             return
 
         project = self.bot.project_manager.get_project_by_thread(channel.id)
