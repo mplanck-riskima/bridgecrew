@@ -28,6 +28,8 @@ ReplyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 
 TicketTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 TicketDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)]
+# Goes into an "[order-feature:...]" marker, so no brackets or newlines.
+FeatureName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100, pattern=r"^[^\[\]\r\n]*$")]
 NO_WA_CONTACT = "Discord-created tickets have no WhatsApp contact"
 
 router = APIRouter(tags=["tickets"])
@@ -53,6 +55,7 @@ class TicketPatch(BaseModel):
     status: TicketStatus | None = None
     note: str = ""
     related_order_id: str | None = None
+    feature_name: FeatureName | None = None
 
 
 class TicketCreate(BaseModel):
@@ -61,6 +64,7 @@ class TicketCreate(BaseModel):
     description: TicketDescription = ""
     discord_channel_id: str = ""
     reporter_name: str = ""
+    feature_name: FeatureName = ""
 
 
 class ChannelBody(BaseModel):
@@ -84,7 +88,8 @@ def list_tickets(project_id: str | None = None, status: str | None = None) -> li
 def create_ticket(body: TicketCreate) -> dict:
     return _serialize(
         store.create_discord_ticket(
-            body.project_id, body.title, body.description, body.discord_channel_id, body.reporter_name
+            body.project_id, body.title, body.description, body.discord_channel_id, body.reporter_name,
+            body.feature_name,
         )
     )
 
@@ -109,6 +114,8 @@ def _supersede_quietly(order_id: str, ticket_id: str) -> None:
 @router.patch("/tickets/{ticket_id}")
 def patch_ticket(ticket_id: str, body: TicketPatch) -> dict:
     try:
+        if body.feature_name is not None:
+            store.set_feature(ticket_id, body.feature_name)
         if body.status is not None:
             doc = store.set_status(ticket_id, body.status, body.note, body.related_order_id or "")
             if doc.get("status") in _CANCELS_WORK_STATUSES and doc.get("related_order_id"):
@@ -181,7 +188,7 @@ async def work_ticket(ticket_id: str, body: WorkBody | None = None) -> dict:
         "run_at": run_at,
         "completed_at": None,
         "enabled": True,
-        "feature_name": "",
+        "feature_name": ticket.get("feature_name", ""),
         "last_run": None,
         "last_status": "unknown",
         "ticket_id": ticket_id,

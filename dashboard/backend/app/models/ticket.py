@@ -54,6 +54,7 @@ class Ticket(BaseModel):
     discord_channel_id: str = ""
     created_by: str = ""
     related_order_id: str | None = None
+    feature_name: str = ""
     reply_drafts: list[ReplyDraft] = Field(default_factory=list)
     history: list[HistoryEntry] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=_now)

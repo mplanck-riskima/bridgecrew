@@ -100,6 +100,7 @@ def create_discord_ticket(
     description: str,
     discord_channel_id: str,
     reporter_name: str,
+    feature_name: str = "",
 ) -> dict:
     """Create a backlog ticket from Discord; never dispatched (no WhatsApp contact)."""
     now = datetime.now(UTC)
@@ -113,6 +114,7 @@ def create_discord_ticket(
         "source_id": discord_channel_id or "",
         "discord_channel_id": discord_channel_id or "",
         "created_by": reporter_name,
+        "feature_name": feature_name,
         "whatsapp_message_ids": [],
         "related_order_id": None,
         "reply_drafts": [],
@@ -123,6 +125,17 @@ def create_discord_ticket(
     }
     doc["_id"] = db.tickets_col().insert_one(doc).inserted_id
     return doc
+
+
+def set_feature(ticket_id: str, feature_name: str) -> dict:
+    """Set or clear ("") a ticket's feature. Status and history are untouched."""
+    res = db.tickets_col().update_one(
+        {"_id": _oid(ticket_id)},
+        {"$set": {"feature_name": feature_name, "updated_at": datetime.now(UTC)}},
+    )
+    if res.matched_count == 0:
+        raise TicketNotFound(ticket_id)
+    return get_ticket(ticket_id)
 
 
 def get_ticket(ticket_id: str) -> dict:
