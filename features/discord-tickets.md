@@ -31,9 +31,13 @@ Flow:
 4. Rollback: if immediate dispatch does not report `dispatched` (including when the bot's Discord user id cannot be resolved: the bot ignores its own `[order]` posts that do not mention it, so work orders fail instead of posting without a mention; recurring orders keep their old behaviour), the previous status and `related_order_id` are restored (guarded so a concurrent change is not clobbered), the order is deleted, and the API returns 502 with detail.
 5. With `run_at` the order is scheduled and the call returns without dispatching.
 
-Channel resolution order: body `discord_channel_id` -> `ticket.discord_channel_id` -> WhatsApp mapping for `source_id` -> most recent mapping or ticket for the same `project_id` with a channel -> 422 "pass discord_channel_id".
+Channel resolution order (first non-empty wins; "project thread" is the project's `discord_channel_id`):
 
-Supersede rules: `force` replaces the ticket's previous work order, which is marked SUPERSEDED (disabled, never fires). Setting the ticket `resolved`/`closed` via PATCH also supersedes its pending work order.
+- Discord and dashboard tickets: body `discord_channel_id` -> project thread -> `ticket.discord_channel_id` (so a recreated thread beats a stale stored id).
+- WhatsApp tickets: body `discord_channel_id` -> `ticket.discord_channel_id` -> WhatsApp mapping for `source_id` -> project thread.
+- Both then: newest WhatsApp mapping for the project -> newest ticket of the project with a channel -> 422 "pass discord_channel_id".
+
+Supersede rules: `force` replaces the ticket's previous work order, which is marked SUPERSEDED (disabled, never fires). Setting the ticket `resolved`/`closed`, or parking it as `backlog`/`waiting_owner`, via PATCH also supersedes its pending (not yet run) work order.
 
 What the work agent is told: the ticket id, the cleaned title, a cleaned excerpt (<= 1200 chars, passed through `clean_client_text` so client text cannot forge bot markers), and an instruction to call `get_ticket(ticket_id)` for the exact text. It should investigate and fix in the project, then call `update_ticket(status="resolved", note=...)`; if blocked or it needs the owner, `update_ticket(status="waiting_owner", note=...)` and say so in the thread; and not message the client on WhatsApp unless the owner asks. It is told the one-time order will not run again and not to delete it.
 

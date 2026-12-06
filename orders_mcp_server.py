@@ -207,7 +207,8 @@ def work_ticket(ticket_id: str, run_at: str = "", force: bool = False, discord_c
 def update_ticket(ticket_id: str, status: str = "", note: str = "", related_order_id: str = "") -> dict:
     """Update a ticket's status, add a note, or link a related order. Empty args are left unchanged.
 
-    Notes are internal history, not customer-facing.
+    Notes are internal history, not customer-facing. Setting status to backlog
+    or waiting_owner cancels a pending scheduled work order.
     """
     body = {k: v for k, v in (("status", status), ("note", note),
                               ("related_order_id", related_order_id)) if v}
