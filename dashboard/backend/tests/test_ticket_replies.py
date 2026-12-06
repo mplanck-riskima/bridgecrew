@@ -187,3 +187,92 @@ def test_reply_routes_require_auth(client):
     assert client.post("/api/tickets/x/reply", json={"text": "a"}).status_code == 401
     assert client.post("/api/tickets/x/drafts/y/approve").status_code == 401
     assert client.post("/api/tickets/x/drafts/y/reject").status_code == 401
+
+
+# --- ambiguous send outcomes -------------------------------------------------
+
+import asyncio  # noqa: E402
+
+
+def _approve(client, tid, d):
+    return client.post(f"/api/tickets/{tid}/drafts/{d}/approve", headers=H)
+
+
+def _status(tid):
+    return t.get_ticket(str(tid))["reply_drafts"][0]["status"]
+
+
+def test_unknown_send_leaves_send_unknown_and_second_approve_409(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    send.side_effect = WhatsAppSendError(0, "ReadTimeout", delivery_unknown=True)
+    r = _approve(client, tk["_id"], d)
+    assert r.status_code == 502 and r.json()["delivery_unknown"] is True and "do NOT retry" in r.json()["detail"]
+    assert _status(tk["_id"]) == "send_unknown"
+    assert t.get_ticket(str(tk["_id"]))["history"][-1]["kind"] == "reply_unknown"
+    send.side_effect = None
+    assert _approve(client, tk["_id"], d).status_code == 409
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/reject", headers=H).status_code == 409
+    assert send.await_count == 1
+
+
+def test_unparseable_2xx_unknown_not_rearmed(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    send.side_effect = WhatsAppSendError(200, "unexpected", delivery_unknown=True)
+    assert _approve(client, tk["_id"], d).status_code == 502
+    assert _status(tk["_id"]) == "send_unknown"
+
+
+def test_definite_not_sent_returns_to_pending_and_retry_works(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    for err in (WhatsAppSendError(0, "ConnectError"), WhatsAppSendError(400, "bad")):
+        send.side_effect = err
+        r = _approve(client, tk["_id"], d)
+        assert r.status_code == 502 and "delivery_unknown" not in r.json()
+        assert _status(tk["_id"]) == "pending"
+    send.side_effect = None
+    assert _approve(client, tk["_id"], d).status_code == 200
+
+
+def test_cancellation_leaves_draft_non_pending(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    send.side_effect = asyncio.CancelledError()
+    with pytest.raises(BaseException):
+        _approve(client, tk["_id"], d)
+    assert _status(tk["_id"]) == "send_unknown"
+
+
+def test_dm_unknown_returns_502_unknown_and_records_history(client, send, discord):
+    tk = _dm()
+    send.side_effect = WhatsAppSendError(0, "ReadTimeout", delivery_unknown=True)
+    r = client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H)
+    assert r.status_code == 502 and r.json()["delivery_unknown"] is True
+    assert t.get_ticket(str(tk["_id"]))["history"][-1]["kind"] == "reply_unknown"
+
+
+def test_dm_success_with_record_failure_returns_200_recorded_false(client, send, discord):
+    tk = _dm()
+    with patch("app.routers.tickets.store.add_reply", side_effect=RuntimeError("db")):
+        r = client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H)
+    assert r.status_code == 200 and r.json() == {"status": "sent", "recorded": False}
+    assert send.await_count == 1
+
+
+def test_finish_draft_failure_after_send_still_200(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    with patch("app.routers.tickets.store.finish_draft", side_effect=RuntimeError("db")):
+        r = _approve(client, tk["_id"], d)
+    assert r.status_code == 200 and r.json()["recorded"] is False
+    assert send.await_count == 1
+    assert _status(tk["_id"]) == "sending"  # stuck, never re-armed
+
+
+def test_approve_dm_source_draft_409(client, send, discord):
+    tk = _dm()
+    draft = t.create_draft(str(tk["_id"]), "sneaky")
+    assert _approve(client, tk["_id"], draft["id"]).status_code == 409
+    send.assert_not_awaited()

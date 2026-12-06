@@ -167,8 +167,9 @@ def add_note(ticket_id: str, note: str = "", related_order_id: str = "") -> dict
 # {id, text, status, created_at}. Statuses: pending | rejected | sent, plus a
 # transient internal "sending" state: approve claims a pending draft by
 # flipping it to "sending" with a conditional update, so concurrent approvals
-# cannot both send. It becomes "sent" on success or reverts to "pending" on
-# failure. ("approved" is never persisted; approval is pending -> sending -> sent.)
+# cannot both send. It becomes "sent" on success, reverts to "pending" only when
+# the send definitely did not happen, and becomes "send_unknown" (terminal, never
+# re-armed) when delivery is ambiguous. ("approved" is never persisted; approval is pending -> sending -> sent.)
 # ---------------------------------------------------------------------------
 
 
@@ -239,6 +240,19 @@ def claim_draft(ticket_id: str, draft_id: str, text: str | None = None) -> dict:
 def release_draft(ticket_id: str, draft_id: str) -> None:
     """Send failed: put a claimed draft back to pending."""
     _transition(ticket_id, draft_id, "sending", "pending")
+
+
+def mark_draft_unknown(ticket_id: str, draft_id: str) -> None:
+    """Delivery outcome ambiguous: park the claimed draft; it is never auto-retried."""
+    _transition(ticket_id, draft_id, "sending", "send_unknown")
+
+
+def add_reply_unknown(ticket_id: str, text: str) -> None:
+    now = datetime.now(UTC)
+    db.tickets_col().update_one(
+        {"_id": _oid(ticket_id)},
+        {"$set": {"updated_at": now}, "$push": {"history": {"at": now, "kind": "reply_unknown", "text": text, "status": None}}},
+    )
 
 
 def finish_draft(ticket_id: str, draft_id: str) -> None:

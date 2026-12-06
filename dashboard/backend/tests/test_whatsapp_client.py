@@ -99,3 +99,46 @@ def test_verify_signature_non_ascii_header_returns_false():
 def test_send_error_detail_truncated_to_500():
     e = whatsapp.WhatsAppSendError(400, "x" * 2000)
     assert len(e.detail) == 500
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc,unknown",
+    [
+        (httpx.ConnectError("x"), False),
+        (httpx.ConnectTimeout("x"), False),
+        (httpx.PoolTimeout("x"), False),
+        (httpx.ReadTimeout("x"), True),
+        (httpx.WriteTimeout("x"), True),
+        (httpx.RemoteProtocolError("x"), True),
+    ],
+)
+async def test_send_text_classifies_network_errors(exc, unknown):
+    cls, _ = _patched(exc=exc)
+    with patch("app.whatsapp.httpx.AsyncClient", cls):
+        with pytest.raises(whatsapp.WhatsAppSendError) as ei:
+            await whatsapp.send_text(to="1", text="x", is_group=False)
+    assert ei.value.delivery_unknown is unknown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,unknown", [(400, False), (429, False), (500, True), (503, True)])
+async def test_send_text_classifies_http_status(status, unknown):
+    cls, _ = _patched(_resp(status, text="e"))
+    with patch("app.whatsapp.httpx.AsyncClient", cls):
+        with pytest.raises(whatsapp.WhatsAppSendError) as ei:
+            await whatsapp.send_text(to="1", text="x", is_group=False)
+    assert ei.value.delivery_unknown is unknown
+
+
+@pytest.mark.asyncio
+async def test_send_text_unparseable_2xx_is_unknown():
+    cls, _ = _patched(_resp(200, text="ok", data={"nope": 1}))
+    with patch("app.whatsapp.httpx.AsyncClient", cls):
+        with pytest.raises(whatsapp.WhatsAppSendError) as ei:
+            await whatsapp.send_text(to="1", text="x", is_group=False)
+    assert ei.value.delivery_unknown is True
+
+
+def test_send_error_defaults_delivery_known():
+    assert whatsapp.WhatsAppSendError(400, "x").delivery_unknown is False

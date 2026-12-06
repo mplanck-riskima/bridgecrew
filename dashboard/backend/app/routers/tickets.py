@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
 from app import db, tickets as store
@@ -117,13 +118,30 @@ def _sent_echo(ticket: dict, text: str) -> str:
     return f"📤 Sent to {dest} (ticket {ticket['_id']}): {clean_client_text(text)}"
 
 
-def _send_failed(exc: WhatsAppSendError) -> HTTPException:
-    log.warning("WhatsApp send failed (status %s)", exc.status)
-    return HTTPException(status_code=502, detail=f"WhatsApp send failed (status {exc.status})")
+def _send_failed(exc: WhatsAppSendError) -> JSONResponse:
+    log.warning("WhatsApp send failed (status %s, delivery_unknown=%s)", exc.status, exc.delivery_unknown)
+    if exc.delivery_unknown:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "detail": "WhatsApp send outcome unknown: do NOT retry; delivery unknown, check WhatsApp",
+                "delivery_unknown": True,
+            },
+        )
+    return JSONResponse(status_code=502, content={"detail": f"WhatsApp send failed (status {exc.status})"})
+
+
+def _best_effort(what: str, ticket_id: str, fn, *args) -> bool:
+    try:
+        fn(*args)
+        return True
+    except Exception:
+        log.error("%s failed for ticket %s", what, ticket_id)
+        return False
 
 
 @router.post("/tickets/{ticket_id}/reply")
-async def reply_to_ticket(ticket_id: str, body: ReplyBody) -> dict:
+async def reply_to_ticket(ticket_id: str, body: ReplyBody):
     try:
         ticket = store.get_ticket(ticket_id)
     except store.TicketNotFound:
@@ -147,10 +165,15 @@ async def reply_to_ticket(ticket_id: str, body: ReplyBody) -> dict:
     try:
         await send_text(to=ticket["source_id"], text=text, is_group=False)
     except WhatsAppSendError as exc:
-        raise _send_failed(exc)
-    store.add_reply(ticket_id, text)
+        if exc.delivery_unknown:
+            _best_effort("reply_unknown history write", ticket_id, store.add_reply_unknown, ticket_id, text)
+        return _send_failed(exc)
+    except BaseException:
+        _best_effort("reply_unknown history write", ticket_id, store.add_reply_unknown, ticket_id, text)
+        raise
+    recorded = _best_effort("reply history write", ticket_id, store.add_reply, ticket_id, text)
     await _echo(ticket, _sent_echo(ticket, text))
-    return {"status": "sent"}
+    return {"status": "sent"} if recorded else {"status": "sent", "recorded": False}
 
 
 def _cap_keep_tail(content: str) -> str:
@@ -162,10 +185,12 @@ def _cap_keep_tail(content: str) -> str:
 
 
 @router.post("/tickets/{ticket_id}/drafts/{draft_id}/approve")
-async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None = None) -> dict:
+async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None = None):
     edited = body.text if body else None
     try:
         ticket = store.get_ticket(ticket_id)
+        if ticket.get("source_type") != "group":
+            raise HTTPException(status_code=409, detail="Only group drafts can be approved")
         draft = store.claim_draft(ticket_id, draft_id, edited)
     except (store.TicketNotFound, store.DraftNotFound):
         raise _not_found()
@@ -176,14 +201,20 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
     try:
         await send_text(to=ticket["source_id"], text=text, is_group=is_group)
     except WhatsAppSendError as exc:
-        store.release_draft(ticket_id, draft_id)
-        raise _send_failed(exc)
+        if exc.delivery_unknown:
+            _best_effort("draft unknown mark", ticket_id, store.mark_draft_unknown, ticket_id, draft_id)
+            _best_effort("reply_unknown history write", ticket_id, store.add_reply_unknown, ticket_id, text)
+        else:
+            store.release_draft(ticket_id, draft_id)
+        return _send_failed(exc)
     except BaseException:
-        store.release_draft(ticket_id, draft_id)
+        # Cancelled after the request started: outcome unknown, never re-arm.
+        _best_effort("draft unknown mark", ticket_id, store.mark_draft_unknown, ticket_id, draft_id)
+        _best_effort("reply_unknown history write", ticket_id, store.add_reply_unknown, ticket_id, text)
         raise
-    store.finish_draft(ticket_id, draft_id)
+    recorded = _best_effort("draft finish", ticket_id, store.finish_draft, ticket_id, draft_id)
     await _echo(ticket, _sent_echo(ticket, text))
-    return {"status": "sent"}
+    return {"status": "sent"} if recorded else {"status": "sent", "recorded": False}
 
 
 @router.post("/tickets/{ticket_id}/drafts/{draft_id}/reject")

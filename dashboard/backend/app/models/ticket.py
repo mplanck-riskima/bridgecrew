@@ -30,7 +30,7 @@ class Reporter(BaseModel):
 class ReplyDraft(BaseModel):
     id: str = ""
     text: str
-    status: Literal["pending", "approved", "rejected", "sent"] = "pending"
+    status: Literal["pending", "approved", "rejected", "sending", "send_unknown", "sent"] = "pending"
     created_at: datetime = Field(default_factory=_now)
 
 
