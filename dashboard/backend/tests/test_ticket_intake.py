@@ -1,5 +1,7 @@
 """POST /api/ticket-intake: outside systems file backlog tickets with their own key."""
 
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -159,3 +161,19 @@ def test_stored_bad_feature_name_gets_no_marker(client, mongo, monkeypatch):
     client.post(f"/api/orders/{order['_id']}/trigger", headers=H)
     sent = send.await_args.args[1]
     assert "[order-feature:" not in sent and "[persona:" not in sent
+
+
+def test_repeat_trim_is_exact_when_timestamps_collide(client, monkeypatch):
+    frozen = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    first = _file(client, external_ref="x").json()["id"]
+    monkeypatch.setattr(tickets, "datetime", _Frozen)
+    for i in range(105):
+        tickets.create_external_ticket("p1", "Disk full", str(i), "monitor", "x", "")
+    texts = [h["text"] for h in tickets.get_ticket(first)["history"] if h["kind"] == "repeat"]
+    assert texts == [str(i) for i in range(5, 105)]

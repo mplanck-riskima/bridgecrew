@@ -135,10 +135,9 @@ def _trim_repeats(oid: ObjectId) -> None:
     history = db.tickets_col().find_one({"_id": oid}).get("history") or []
     repeats = [h for h in history if h.get("kind") == "repeat"]
     if len(repeats) > REPEAT_HISTORY:
-        newest_dropped = repeats[-REPEAT_HISTORY - 1]["at"]
-        db.tickets_col().update_one(
-            {"_id": oid}, {"$pull": {"history": {"kind": "repeat", "at": {"$lte": newest_dropped}}}}
-        )
+        # By id, not timestamp: several entries can share a clock reading
+        dropped = [h["id"] for h in repeats[:-REPEAT_HISTORY]]
+        db.tickets_col().update_one({"_id": oid}, {"$pull": {"history": {"id": {"$in": dropped}}}})
 
 
 def create_external_ticket(
@@ -165,7 +164,7 @@ def create_external_ticket(
             }
         )
         if existing is not None:
-            entry = {"at": now, "kind": "repeat", "text": (description or title)[:REPEAT_TEXT], "status": None}
+            entry = {"id": str(ObjectId()), "at": now, "kind": "repeat", "text": (description or title)[:REPEAT_TEXT], "status": None}
             db.tickets_col().update_one(
                 {"_id": existing["_id"]},
                 {"$set": {"updated_at": now}, "$push": {"history": entry}},
