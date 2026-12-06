@@ -9,9 +9,9 @@ from app.config import settings
 
 class WhatsAppSendError(Exception):
     def __init__(self, status: int, detail: str):
-        super().__init__(f"WhatsApp send failed ({status}): {detail}")
+        super().__init__(f"WhatsApp send failed ({status}): {str(detail)[:500]}")
         self.status = status
-        self.detail = detail
+        self.detail = str(detail)[:500]
 
 
 def verify_signature(raw_body: bytes, header: str | None) -> bool:

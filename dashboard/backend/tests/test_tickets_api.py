@@ -81,3 +81,18 @@ def test_patch_status_adds_exactly_one_entry(client):
     r = client.patch(f"/api/tickets/{a['_id']}", json={"status": "triaged"}, headers=H).json()
     assert len(r["history"]) == n + 1 and r["history"][-1]["status"] == "triaged"
     assert r["reply_drafts"] == []
+
+
+def test_channel_kind_must_be_group_or_dm(client):
+    body = {"external_id": "x", "kind": "bogus", "project_id": "p", "discord_channel_id": "d"}
+    assert client.put("/api/whatsapp/channels", json=body, headers=H).status_code == 422
+
+
+def test_list_tickets_sorted_by_updated_at_desc(client, mongo):
+    a = _mk("p1", 1)
+    b = _mk("p1", 2)
+    c = _mk("p1", 3)
+    t.add_note(str(a["_id"]), "touch")  # a now most recently updated
+    ids = [x["id"] for x in client.get("/api/tickets", headers=H).json()]
+    assert ids[0] == str(a["_id"])
+    assert set(ids) == {str(a["_id"]), str(b["_id"]), str(c["_id"])}

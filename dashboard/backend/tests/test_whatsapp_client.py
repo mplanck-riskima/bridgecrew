@@ -94,3 +94,8 @@ async def test_send_text_raises_on_network_error():
 
 def test_verify_signature_non_ascii_header_returns_false():
     assert whatsapp.verify_signature(b"{}", "sha256=caf\u00e9") is False
+
+
+def test_send_error_detail_truncated_to_500():
+    e = whatsapp.WhatsAppSendError(400, "x" * 2000)
+    assert len(e.detail) == 500
