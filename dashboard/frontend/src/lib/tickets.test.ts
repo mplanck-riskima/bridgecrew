@@ -242,3 +242,9 @@ describe("api ticket calls", () => {
     expect(last()).toEqual(["GET", "/api/projects?include_archived=true", undefined]);
   });
 });
+
+describe("external tickets", () => {
+  it("are labelled with the calling system", () => {
+    expect(sourceLabel(ticket({ source_type: "external", source_id: "monitor" }))).toBe("External: monitor");
+  });
+});

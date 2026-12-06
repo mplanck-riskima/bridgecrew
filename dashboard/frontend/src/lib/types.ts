@@ -83,7 +83,8 @@ export interface Ticket {
   body: string;
   status: TicketStatus;
   reporter: { name: string; phone: string };
-  source_type: "group" | "dm" | "discord";
+  source_type: "group" | "dm" | "discord" | "external";
+  source_id?: string;
   feature_name?: string;
   last_dispatched_at?: string | null;
   created_by?: string;

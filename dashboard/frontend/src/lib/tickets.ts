@@ -54,7 +54,8 @@ export function groupByProject(tickets: Ticket[], projects: Project[]): TicketGr
   return [...groups.values()];
 }
 
-export function sourceLabel(t: Ticket): "WhatsApp group" | "WhatsApp DM" | "Discord" | "Dashboard" {
+export function sourceLabel(t: Ticket): string {
+  if (t.source_type === "external") return `External: ${t.source_id ?? "unknown"}`;
   if (t.source_type === "group") return "WhatsApp group";
   if (t.source_type === "dm") return "WhatsApp DM";
   return t.created_by === "dashboard" ? "Dashboard" : "Discord";

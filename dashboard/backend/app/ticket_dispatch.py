@@ -7,7 +7,7 @@ import logging
 from datetime import UTC, datetime
 
 from app import tickets
-from app.models.ticket import TicketStatus
+from app.models.ticket import NO_WHATSAPP_SOURCES, TicketStatus
 from app.routers.orders import _dispatch_to_discord, _get_bot_id
 
 log = logging.getLogger(__name__)
@@ -93,7 +93,7 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
 
 
 def _never_dispatched(ticket: dict) -> bool:
-    return ticket.get("source_type") == "discord" or ticket.get("status") == TicketStatus.BACKLOG.value
+    return ticket.get("source_type") in NO_WHATSAPP_SOURCES or ticket.get("status") == TicketStatus.BACKLOG.value
 
 
 async def dispatch_now(ticket_id: str) -> str:

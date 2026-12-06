@@ -9,7 +9,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 
 from app import db
-from app.models.ticket import TicketStatus
+from app.models.ticket import NO_WHATSAPP_SOURCES, TicketStatus
 
 MERGE_WINDOW = timedelta(minutes=30)
 _DONE = [TicketStatus.RESOLVED.value, TicketStatus.CLOSED.value]
@@ -52,7 +52,7 @@ def find_open_ticket(project_id: str, source_id: str, reporter_phone: str, now: 
             "source_id": source_id,
             "reporter.phone": reporter_phone,
             "status": {"$nin": _DONE},
-            "source_type": {"$ne": "discord"},
+            "source_type": {"$nin": list(NO_WHATSAPP_SOURCES)},
         }
     )
     best = None
@@ -127,6 +127,66 @@ def create_discord_ticket(
     return doc
 
 
+REPEAT_HISTORY = 100
+
+
+def create_external_ticket(
+    project_id: str,
+    title: str,
+    description: str,
+    source: str,
+    external_ref: str,
+    feature_name: str,
+) -> tuple[dict, bool]:
+    """File a backlog ticket for an outside system. Returns (ticket, created).
+
+    A repeat of an unfinished ticket's external_ref is noted on it instead.
+    """
+    now = datetime.now(UTC)
+    if external_ref:
+        existing = db.tickets_col().find_one(
+            {
+                "project_id": project_id,
+                "source_type": "external",
+                "source_id": source,
+                "external_ref": external_ref,
+                "status": {"$nin": _DONE},
+            }
+        )
+        if existing is not None:
+            entry = {"at": now, "kind": "repeat", "text": description or title, "status": None}
+            db.tickets_col().update_one(
+                {"_id": existing["_id"]},
+                {
+                    "$set": {"updated_at": now},
+                    "$push": {"history": {"$each": [entry], "$slice": -REPEAT_HISTORY}},
+                },
+            )
+            return existing, False
+    doc = {
+        "project_id": project_id,
+        "title": title,
+        "body": description or title,
+        "status": TicketStatus.BACKLOG.value,
+        "reporter": {"name": source, "phone": ""},
+        "source_type": "external",
+        "source_id": source,
+        "external_ref": external_ref,
+        "discord_channel_id": "",
+        "created_by": source,
+        "feature_name": feature_name,
+        "whatsapp_message_ids": [],
+        "related_order_id": None,
+        "reply_drafts": [],
+        "history": [{"at": now, "kind": "created", "text": title, "status": None}],
+        "last_inbound_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.tickets_col().insert_one(doc).inserted_id
+    return doc, True
+
+
 def set_feature(ticket_id: str, feature_name: str) -> dict:
     """Set or clear ("") a ticket's feature. Status and history are untouched."""
     res = db.tickets_col().update_one(
@@ -169,7 +229,7 @@ def mark_dispatched(ticket_id: str, watermark: datetime) -> None:
 def tickets_needing_dispatch() -> list[dict]:
     """Open tickets never dispatched, or with an inbound message newer than the last dispatch."""
     out = []
-    query = {"status": {"$nin": _DONE + [TicketStatus.BACKLOG.value]}, "source_type": {"$ne": "discord"}}
+    query = {"status": {"$nin": _DONE + [TicketStatus.BACKLOG.value]}, "source_type": {"$nin": list(NO_WHATSAPP_SOURCES)}}
     for doc in db.tickets_col().find(query):
         last = doc.get("last_dispatched_at")
         if last is None or _aware(doc["last_inbound_at"]) > _aware(last):
@@ -233,7 +293,7 @@ def resolve_work_channel(ticket: dict, override: str = "") -> str | None:
     """
     if (override or "").strip():
         return override.strip()
-    if ticket.get("source_type") == "discord":
+    if ticket.get("source_type") in NO_WHATSAPP_SOURCES:
         channel = _project_channel(ticket.get("project_id")) or ticket.get("discord_channel_id")
     else:
         channel = ticket.get("discord_channel_id")

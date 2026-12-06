@@ -13,6 +13,10 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+# Sources with no WhatsApp contact: never auto-dispatched and never replied to.
+NO_WHATSAPP_SOURCES = ("discord", "external")
+
+
 class TicketStatus(StrEnum):
     BACKLOG = "backlog"
     NEW = "new"
@@ -48,13 +52,14 @@ class Ticket(BaseModel):
     body: str
     status: TicketStatus = TicketStatus.NEW
     reporter: Reporter
-    source_type: Literal["group", "dm", "discord"]
+    source_type: Literal["group", "dm", "discord", "external"]
     source_id: str
     whatsapp_message_ids: list[str] = Field(default_factory=list)
     discord_channel_id: str = ""
     created_by: str = ""
     related_order_id: str | None = None
     feature_name: str = ""
+    external_ref: str = ""
     reply_drafts: list[ReplyDraft] = Field(default_factory=list)
     history: list[HistoryEntry] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=_now)

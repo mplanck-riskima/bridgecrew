@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
 from app import db, reply_limits, scheduler as sched, tickets as store
-from app.models.ticket import TicketStatus
+from app.models.ticket import NO_WHATSAPP_SOURCES, TicketStatus
 from app.order_time import iso_z, parse_run_at
 from app.routers import orders as orders_router
 from app.routers.orders import _dispatch_to_discord
@@ -314,7 +314,7 @@ async def reply_to_ticket(ticket_id: str, body: ReplyBody):
         ticket = store.get_ticket(ticket_id)
     except store.TicketNotFound:
         raise HTTPException(status_code=404, detail="Ticket not found")
-    if ticket.get("source_type") == "discord":
+    if ticket.get("source_type") in NO_WHATSAPP_SOURCES:
         raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
     text = body.text
     if ticket.get("source_type") == "group":
@@ -370,7 +370,7 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
     edited = body.text if body else None
     try:
         ticket = store.get_ticket(ticket_id)
-        if ticket.get("source_type") == "discord":
+        if ticket.get("source_type") in NO_WHATSAPP_SOURCES:
             raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
         if ticket.get("source_type") != "group":
             raise HTTPException(status_code=409, detail="Only group drafts can be approved")
@@ -415,7 +415,7 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
 @router.post("/tickets/{ticket_id}/drafts/{draft_id}/reject")
 def reject_draft(ticket_id: str, draft_id: str) -> dict:
     try:
-        if store.get_ticket(ticket_id).get("source_type") == "discord":
+        if store.get_ticket(ticket_id).get("source_type") in NO_WHATSAPP_SOURCES:
             raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
         store.reject_draft(ticket_id, draft_id)
     except (store.TicketNotFound, store.DraftNotFound):
