@@ -152,7 +152,12 @@ class ProjectsCog(commands.Cog):
             "not found": " (Thread not found — do it manually.)",
         }.get(outcome, "")
 
-        msg = f"Project `{name}` moved to `.archived/{name}` and removed from tracking.{thread_note}"
+        dashboard_note = {
+            True: " Removed from the website.",
+            False: " (Website update failed — run `/sync-projects` to retry.)",
+        }.get(await pm.archive_dashboard_project(name), "")
+
+        msg = f"Project `{name}` moved to `.archived/{name}` and removed from tracking.{thread_note}{dashboard_note}"
         if agent_notes:
             msg += "\n" + "\n".join(f"- {n}" for n in agent_notes)
         await interaction.followup.send(msg)

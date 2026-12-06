@@ -21,6 +21,10 @@ from models.project import Project
 
 log = logging.getLogger(__name__)
 
+# config.json key: names whose dashboard record the bot archived itself. Only these are
+# restored when the folder returns; a project archived on the website stays archived.
+BOT_ARCHIVED_KEY = "dashboard_archived_by_bot"
+
 
 class ProjectManager:
     def __init__(self, workspace_dir: str, guild_id: int, channel_id: int) -> None:
@@ -173,6 +177,31 @@ class ProjectManager:
             log.warning("Failed to archive thread %s for %s: %s", thread_id, project_name, e)
             return "failed"
 
+    async def archive_dashboard_project(self, name: str) -> bool | None:
+        """Mark the dashboard's record(s) for a project archived so the website drops it.
+
+        Returns True if updated, False if an update failed, None if there was no active
+        record (or the dashboard could not be read). Never raises.
+        """
+        from core import bridgecrew_client as client
+        try:
+            records = await asyncio.to_thread(client.get_projects)
+            outcome: bool | None = None
+            for record in records:
+                if record.get("name", "").lower() != name.lower():
+                    continue
+                ok = await asyncio.to_thread(
+                    client.update_project, record["project_id"], {"status": "archived"}
+                )
+                outcome = ok and outcome is not False
+                if ok:
+                    self._config[BOT_ARCHIVED_KEY] = sorted(set(self._config.get(BOT_ARCHIVED_KEY, [])) | {name})
+                    save_config(self._config)
+            return outcome
+        except Exception as exc:
+            log.warning("Failed to archive dashboard project %s: %s", name, exc)
+            return False
+
     def get_project_dir(self, project: Project) -> Path:
         return self.workspace / project.name
 
@@ -214,12 +243,23 @@ class ProjectManager:
 
         # Projects archived in the dashboard: close their threads and skip normal sync
         # (otherwise the loop below would unarchive the thread or create a duplicate project).
-        from core.bridgecrew_client import get_projects as _dash_projects
-        archived_names = {
-            p.get("name")
-            for p in _dash_projects(include_archived=True)
-            if p.get("status") == "archived"
-        }
+        from core.bridgecrew_client import get_projects as _dash_projects, update_project as _update_project
+        records = _dash_projects(include_archived=True)
+        active_names = {p.get("name") for p in records if p.get("status") != "archived"}
+        # An old archived record must not close a project that also has a live one.
+        archived_names = {p.get("name") for p in records} - active_names
+
+        # A project the bot archived whose folder is back: reactivate its record rather
+        # than creating a duplicate.
+        bot_archived = set(self._config.get(BOT_ARCHIVED_KEY, []))
+        restored: set[str] = set()
+        for name in discovered:
+            if name in archived_names and name in bot_archived:
+                record = next(p for p in records if p.get("name") == name)  # newest first
+                if await asyncio.to_thread(_update_project, record["project_id"], {"status": "active"}):
+                    restored.add(name)
+                    archived_names.discard(name)
+                    self._config[BOT_ARCHIVED_KEY] = sorted(set(self._config[BOT_ARCHIVED_KEY]) - {name})
 
         for name in discovered:
             if name in archived_names and name in self._projects:
@@ -294,7 +334,6 @@ class ProjectManager:
             # `thread` is None when (re)creation failed; the tracked id is then stale.
             if thread and name not in archived_names and state.get("bridgecrew_project_id"):
                 try:
-                    from core.bridgecrew_client import update_project as _update_project
                     await asyncio.to_thread(
                         _update_project,
                         state["bridgecrew_project_id"],
@@ -324,6 +363,24 @@ class ProjectManager:
                 self._config = remove_project_from_config(self._config, name)
                 results[name] = f"removed (directory missing, thread {outcome})"
                 log.info("Removed project %s from tracking — directory not found", name)
+
+        for name in restored:
+            results[name] = f"{results.get(name, 'exists')}, restored on dashboard"
+
+        # Drop dashboard projects that no longer have a folder. An empty or unreachable
+        # workspace (unmounted drive, wrong path) must not archive everything.
+        if discovered:
+            folders = {n.lower() for n in discovered}
+            missing = {
+                p["name"] for p in _dash_projects()
+                if p.get("name") and p["name"].lower() not in folders
+            }
+            for name in sorted(missing):
+                ok = await self.archive_dashboard_project(name)
+                if ok is None:
+                    continue
+                note = "archived on dashboard" if ok else "dashboard update failed"
+                results[name] = f"{results[name]}, {note}" if name in results else f"{note} (no folder)"
 
         self.load_agents_from_disk()
         await self._close_agents_with_missing_threads(bot)
