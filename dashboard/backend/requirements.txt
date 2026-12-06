@@ -10,4 +10,3 @@ apscheduler>=3.10.4
 google-auth[requests]>=2.30.0
 PyJWT>=2.9.0
 pytest>=8.0.0
-mongomock>=4.1.0
