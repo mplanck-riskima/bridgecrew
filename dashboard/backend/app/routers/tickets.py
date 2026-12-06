@@ -10,10 +10,13 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
-from app import db, reply_limits, tickets as store
+from app import db, reply_limits, scheduler as sched, tickets as store
 from app.models.ticket import TicketStatus
+from app.order_time import iso_z, parse_run_at
+from app.routers import orders as orders_router
 from app.routers.orders import _dispatch_to_discord
 from app.ticket_dispatch import clean_client_text
+from app.ticket_work import build_work_prompt
 from app.whatsapp import WhatsAppSendError, send_text
 
 log = logging.getLogger(__name__)
@@ -95,6 +98,100 @@ def patch_ticket(ticket_id: str, body: TicketPatch) -> dict:
         return _serialize(store.get_ticket(ticket_id))
     except store.TicketNotFound:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+
+class WorkBody(BaseModel):
+    run_at: str = ""
+    force: bool = False
+    discord_channel_id: str = ""
+
+
+_DONE_STATUSES = (TicketStatus.RESOLVED.value, TicketStatus.CLOSED.value)
+BUSY_DETAIL = "Ticket is already being worked (in_progress with an order); pass force=true to re-run"
+DONE_DETAIL = "Ticket is resolved/closed; reopen it before working it"
+
+
+@router.post("/tickets/{ticket_id}/work")
+async def work_ticket(ticket_id: str, body: WorkBody | None = None) -> dict:
+    """Work a ticket now (or at run_at) via a one-time order to the project's Discord thread.
+
+    The ticket is linked (in_progress + related_order_id) BEFORE dispatch so a fast
+    agent's update_ticket(resolved) can't be overwritten; a failed immediate
+    dispatch restores the previous status/related_order_id and deletes the order.
+    """
+    body = body or WorkBody()
+    try:
+        ticket = store.get_ticket(ticket_id)
+    except store.TicketNotFound:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    if ticket.get("status") in _DONE_STATUSES:
+        raise HTTPException(status_code=409, detail=DONE_DETAIL)
+    if not body.force and ticket.get("status") == TicketStatus.IN_PROGRESS.value and ticket.get("related_order_id"):
+        raise HTTPException(status_code=409, detail=BUSY_DETAIL)
+
+    now = datetime.now(UTC)
+    run_at = None
+    if body.run_at.strip():
+        try:
+            run_at = parse_run_at(body.run_at)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        if run_at < now - timedelta(seconds=60):
+            raise HTTPException(status_code=422, detail="run_at is in the past")
+    immediate = run_at is None or run_at <= now
+    run_at = run_at or now
+
+    channel_id = store.resolve_work_channel(ticket, body.discord_channel_id)
+    if not channel_id:
+        raise HTTPException(
+            status_code=422, detail="No Discord channel for this ticket's project: pass discord_channel_id"
+        )
+
+    title = str(ticket.get("title") or "")
+    order = {
+        "name": f"Work ticket: {title[:60]}",
+        "project_id": ticket.get("project_id", ""),
+        "discord_channel_id": channel_id,
+        "prompt": build_work_prompt(ticket),
+        "prompt_template_id": "",
+        "cron_expr": "",
+        "run_at": run_at,
+        "completed_at": None,
+        "enabled": True,
+        "feature_name": "",
+        "last_run": None,
+        "last_status": "unknown",
+        "ticket_id": ticket_id,
+    }
+    order["_id"] = db.orders_col().insert_one(order).inserted_id
+    order_id = str(order["_id"])
+
+    try:
+        prev = store.claim_ticket_for_work(ticket_id, order_id, allow_rework=body.force)
+    except (store.TicketNotFound, store.TicketBusy, store.TicketDone) as exc:
+        db.orders_col().delete_one({"_id": order["_id"]})
+        if isinstance(exc, store.TicketNotFound):
+            raise HTTPException(status_code=404, detail="Ticket not found")
+        raise HTTPException(status_code=409, detail=DONE_DETAIL if isinstance(exc, store.TicketDone) else BUSY_DETAIL)
+
+    scheduled_for = None
+    if immediate:
+        try:
+            status, detail = await orders_router._run_task(order)
+        except Exception as exc:
+            log.exception("Ticket %s work dispatch raised", ticket_id)
+            status, detail = "failed", f"dispatch error: {exc}"
+        if status != "dispatched":
+            store.unlink_work_order(
+                ticket_id, prev["status"], prev["related_order_id"], failed_order_id=order_id, note=f"{status}: {detail}"
+            )
+            db.orders_col().delete_one({"_id": order["_id"]})
+            raise HTTPException(status_code=502, detail=f"Work order dispatch {status}: {detail}")
+    else:
+        sched.reload_schedules()
+        scheduled_for = iso_z(run_at)
+
+    return {"order_id": order_id, "scheduled_for": scheduled_for, "ticket": _serialize(store.get_ticket(ticket_id))}
 
 
 @router.get("/whatsapp/channels")

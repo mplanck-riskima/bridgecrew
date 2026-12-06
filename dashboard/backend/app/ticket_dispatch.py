@@ -168,6 +168,9 @@ def schedule_dispatch(ticket_id: str) -> None:
             return
     except tickets.TicketNotFound:
         pass
+    except Exception as exc:
+        # Fail open: dispatch_now re-checks the ticket before posting anything.
+        log.warning("schedule_dispatch(%s): ticket lookup failed (%s); scheduling anyway", ticket_id, exc)
     _attempts.pop(ticket_id, None)
     _schedule(ticket_id, DEBOUNCE_SECONDS)
 
