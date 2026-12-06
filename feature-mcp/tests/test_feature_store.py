@@ -56,9 +56,12 @@ def test_feature_path_uses_snake_case(store, tmp_project):
     path = tmp_project / ".claude" / "features" / "my_feature.json"
     assert path.exists()
 
-def test_ensure_project_dir_rejects_unknown(store):
-    with pytest.raises(ValueError, match="Unknown project"):
-        store.ensure_project_dir("/nonexistent/path")
+def test_ensure_project_dir_auto_registers_unknown(store, tmp_path):
+    new_dir = tmp_path / "brand-new-project"
+    p = store.ensure_project_dir(str(new_dir))
+    assert p == new_dir
+    assert (new_dir / ".claude" / "features").is_dir()
+    assert new_dir in store._projects
 
 # --- Task 4: Session routing tests ---
 

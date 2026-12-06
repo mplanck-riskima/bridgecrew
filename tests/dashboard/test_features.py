@@ -25,13 +25,13 @@ def test_create_feature(client, auth_headers):
     assert "feature_id" in data
 
 
-def test_create_feature_requires_auth(client):
-    resp = client.post("/api/features", json={
+def test_create_feature_requires_auth(anon_client):
+    resp = anon_client.post("/api/features", json={
         "project_id": "x",
         "name": "feat",
         "session_id": "abc",
     })
-    assert resp.status_code == 403
+    assert resp.status_code == 401
 
 
 def test_update_feature(client, auth_headers):

@@ -110,7 +110,7 @@ def test_feature_start_force_abandons_old_session(mcp_fixture, tmp_project, stor
     assert "abandoned" in statuses
 
 
-def test_feature_start_autocompletes_previous(mcp_fixture, tmp_project, store):
+def test_feature_start_suspends_previous(mcp_fixture, tmp_project, store):
     mcp, store, _ = mcp_fixture
     data = _active_feature("old-feat", "sess-1")
     store.write_feature(tmp_project, "old-feat", data)
@@ -118,7 +118,7 @@ def test_feature_start_autocompletes_previous(mcp_fixture, tmp_project, store):
     mcp.call("feature_start", project_dir=str(tmp_project),
               session_id="sess-1", name="new-feat")
     old = store.read_feature(tmp_project, "old-feat")
-    assert old["status"] == "completed"
+    assert old["status"] == "suspended"
 
 
 # --- feature_resume ---

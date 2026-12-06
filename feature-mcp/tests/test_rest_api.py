@@ -27,10 +27,13 @@ def test_get_features_empty(client):
     assert r.json() == []
 
 
-def test_get_features_unknown_project(client):
+def test_get_features_unknown_project_auto_registers(client, tmp_path_factory):
     c, store, tmp_project = client
-    r = c.get(f"/api/projects/{_encode('/nonexistent')}/features")
-    assert r.status_code == 404
+    new_dir = tmp_path_factory.mktemp("unregistered")
+    r = c.get(f"/api/projects/{_encode(new_dir)}/features")
+    assert r.status_code == 200
+    assert r.json() == []
+    assert new_dir in store._projects
 
 
 def test_post_cost_no_active_feature(client):
@@ -153,13 +156,16 @@ def test_rest_start_force(client):
     assert store.get_session_feature(tmp_project, "sess-old") is None
 
 
-def test_rest_start_unknown_project(client):
+def test_rest_start_unknown_project_auto_registers(client, tmp_path_factory):
     c, store, tmp_project = client
+    new_dir = tmp_path_factory.mktemp("unregistered")
     r = c.post(
-        f"/api/projects/{_encode('/nonexistent')}/features/x/start",
+        f"/api/projects/{_encode(new_dir)}/features/x/start",
         json={"session_id": "s"},
     )
-    assert r.status_code == 404
+    assert r.status_code == 200
+    assert r.json()["status"] == "started"
+    assert new_dir in store._projects
 
 
 # ── POST .../sessions/{id}/resume ─────────────────────────────────────────

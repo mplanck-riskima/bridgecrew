@@ -32,7 +32,15 @@ def sandbox_mongodb():
 
 @pytest.fixture
 def client():
-    """FastAPI TestClient with mongomock backing."""
+    """FastAPI TestClient with mongomock backing, authenticated with the bot API key."""
+    from starlette.testclient import TestClient
+    from app.main import app
+    return TestClient(app, headers={"Authorization": "Bearer test-key"})
+
+
+@pytest.fixture
+def anon_client():
+    """TestClient with no credentials (for asserting auth is enforced)."""
     from starlette.testclient import TestClient
     from app.main import app
     return TestClient(app)

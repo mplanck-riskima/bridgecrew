@@ -15,14 +15,14 @@ def test_ingest_cost(client, auth_headers):
     assert resp.status_code == 201
 
 
-def test_ingest_cost_requires_auth(client):
-    resp = client.post("/api/costs", json={
+def test_ingest_cost_requires_auth(anon_client):
+    resp = anon_client.post("/api/costs", json={
         "project_id": "x",
         "session_id": "s",
         "model": "m",
         "cost_usd": 0.01,
     })
-    assert resp.status_code == 403
+    assert resp.status_code == 401
 
 
 def test_cost_breakdown(client, auth_headers):

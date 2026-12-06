@@ -126,10 +126,11 @@ def test_live_lifecycle_complete(live_project):
 
 
 @skip_no_server
-def test_server_rejects_unknown_project(live_project):
+def test_server_auto_registers_unknown_project(live_project, tmp_path_factory):
     _, client = live_project
+    new_dir = tmp_path_factory.mktemp("unregistered")
     r = client.post(
-        f"/api/projects/{_enc(Path('/absolutely/nonexistent/path'))}/features/x/start",
+        f"/api/projects/{_enc(new_dir)}/features/x/start",
         json={"session_id": "s"},
     )
-    assert r.status_code == 404
+    assert r.status_code == 200
