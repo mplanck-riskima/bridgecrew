@@ -36,6 +36,13 @@ class BridgeCrewSettings(BaseSettings):
     JWT_SECRET: str = ""
     JWT_EXPIRE_HOURS: int = 24
 
+    # WhatsApp Business Cloud API (endpoint disabled when unset)
+    WHATSAPP_ACCESS_TOKEN: str = ""
+    WHATSAPP_APP_SECRET: str = ""
+    WHATSAPP_VERIFY_TOKEN: str = ""
+    WHATSAPP_PHONE_NUMBER_ID: str = ""
+    WHATSAPP_API_VERSION: str = "v21.0"
+
     @property
     def allowed_origins_list(self) -> list[str]:
         return [o.strip() for o in self.ALLOWED_ORIGINS.split(",") if o.strip()]

@@ -1,0 +1,57 @@
+"""Ticket models for WhatsApp client feedback."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class TicketStatus(StrEnum):
+    NEW = "new"
+    TRIAGED = "triaged"
+    IN_PROGRESS = "in_progress"
+    WAITING_OWNER = "waiting_owner"
+    RESOLVED = "resolved"
+    CLOSED = "closed"
+
+
+class Reporter(BaseModel):
+    name: str = ""
+    phone: str = ""
+
+
+class ReplyDraft(BaseModel):
+    id: str = ""
+    text: str
+    status: Literal["pending", "approved", "rejected", "sending", "send_unknown", "sent"] = "pending"
+    created_at: datetime = Field(default_factory=_now)
+
+
+class HistoryEntry(BaseModel):
+    at: datetime = Field(default_factory=_now)
+    kind: str = "note"
+    text: str = ""
+    status: str | None = None
+
+
+class Ticket(BaseModel):
+    project_id: str
+    title: str
+    body: str
+    status: TicketStatus = TicketStatus.NEW
+    reporter: Reporter
+    source_type: Literal["group", "dm"]
+    source_id: str
+    whatsapp_message_ids: list[str] = Field(default_factory=list)
+    related_order_id: str | None = None
+    reply_drafts: list[ReplyDraft] = Field(default_factory=list)
+    history: list[HistoryEntry] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)

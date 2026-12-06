@@ -62,6 +62,31 @@ def project_maintainers_col() -> Collection:
     return get_db()["project_maintainers"]
 
 
+def tickets_col() -> Collection:
+    col = get_db()["tickets"]
+    col.create_index([("project_id", ASCENDING), ("status", ASCENDING)], background=True)
+    return col
+
+
+def whatsapp_channels_col() -> Collection:
+    col = get_db()["whatsapp_channels"]
+    col.create_index([("external_id", ASCENDING)], unique=True, background=True)
+    return col
+
+
+def whatsapp_messages_col() -> Collection:
+    col = get_db()["whatsapp_messages"]
+    col.create_index([("wa_message_id", ASCENDING)], unique=True, background=True)
+    return col
+
+
+def whatsapp_unmapped_col() -> Collection:
+    """One row per unmapped WhatsApp sender that has already been announced."""
+    col = get_db()["whatsapp_unmapped"]
+    col.create_index([("external_id", ASCENDING)], unique=True, background=True)
+    return col
+
+
 def _ensure_activity_expires_at_index() -> None:
     """Sparse TTL index on expires_at for per-maintainer-run retention."""
     col = get_db()["activity"]
