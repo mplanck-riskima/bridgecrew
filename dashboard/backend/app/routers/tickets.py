@@ -16,7 +16,7 @@ from app.order_time import iso_z, parse_run_at
 from app.routers import orders as orders_router
 from app.routers.orders import _dispatch_to_discord
 from app.ticket_dispatch import clean_client_text
-from app.ticket_work import build_work_prompt
+from app.ticket_work import build_work_prompt, supersede_work_order
 from app.whatsapp import WhatsAppSendError, send_text
 
 log = logging.getLogger(__name__)
@@ -86,13 +86,23 @@ def get_ticket(ticket_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
 
+def _supersede_quietly(order_id: str, ticket_id: str) -> None:
+    """Disable a replaced/obsolete pending work order; never raises into the caller."""
+    try:
+        if supersede_work_order(order_id, ticket_id):
+            log.info("Ticket %s: superseded pending work order %s", ticket_id, order_id)
+    except Exception:
+        log.exception("Ticket %s: could not supersede work order %s", ticket_id, order_id)
+
+
 @router.patch("/tickets/{ticket_id}")
 def patch_ticket(ticket_id: str, body: TicketPatch) -> dict:
     try:
         if body.status is not None:
-            return _serialize(
-                store.set_status(ticket_id, body.status, body.note, body.related_order_id or "")
-            )
+            doc = store.set_status(ticket_id, body.status, body.note, body.related_order_id or "")
+            if doc.get("status") in _DONE_STATUSES and doc.get("related_order_id"):
+                _supersede_quietly(str(doc["related_order_id"]), ticket_id)
+            return _serialize(doc)
         if body.note or body.related_order_id:
             return _serialize(store.add_note(ticket_id, body.note, body.related_order_id or ""))
         return _serialize(store.get_ticket(ticket_id))
@@ -166,13 +176,19 @@ async def work_ticket(ticket_id: str, body: WorkBody | None = None) -> dict:
     order["_id"] = db.orders_col().insert_one(order).inserted_id
     order_id = str(order["_id"])
 
+    # Until the link succeeds the order must not survive: any failure deletes it
+    # (an orphaned enabled order would fire on the next reload_schedules()).
     try:
         prev = store.claim_ticket_for_work(ticket_id, order_id, allow_rework=body.force)
-    except (store.TicketNotFound, store.TicketBusy, store.TicketDone) as exc:
+    except BaseException as exc:
         db.orders_col().delete_one({"_id": order["_id"]})
         if isinstance(exc, store.TicketNotFound):
             raise HTTPException(status_code=404, detail="Ticket not found")
-        raise HTTPException(status_code=409, detail=DONE_DETAIL if isinstance(exc, store.TicketDone) else BUSY_DETAIL)
+        if isinstance(exc, (store.TicketBusy, store.TicketDone)):
+            raise HTTPException(
+                status_code=409, detail=DONE_DETAIL if isinstance(exc, store.TicketDone) else BUSY_DETAIL
+            )
+        raise
 
     scheduled_for = None
     if immediate:
@@ -190,6 +206,10 @@ async def work_ticket(ticket_id: str, body: WorkBody | None = None) -> dict:
     else:
         sched.reload_schedules()
         scheduled_for = iso_z(run_at)
+
+    previous_order_id = prev.get("related_order_id")
+    if previous_order_id and str(previous_order_id) != order_id:
+        _supersede_quietly(str(previous_order_id), ticket_id)
 
     return {"order_id": order_id, "scheduled_for": scheduled_for, "ticket": _serialize(store.get_ticket(ticket_id))}
 

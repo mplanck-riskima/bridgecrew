@@ -398,3 +398,140 @@ async def test_schedule_dispatch_fails_open_on_lookup_error(mongo, monkeypatch):
         if task:
             task.cancel()
         await asyncio.sleep(0)
+
+
+# --- review fixes: supersede / orphan / rollback guard ----------------------------
+
+def _future_iso(hours=3):
+    return (datetime.now(UTC) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _job_ids():
+    from app.scheduler import get_scheduler
+
+    return [j.id for j in get_scheduler().get_jobs()]
+
+
+def test_force_supersedes_pending_future_order(client, mongo, dispatch):
+    tid = str(_discord()["_id"])
+    first = _work(client, tid, run_at=_future_iso())
+    assert first.status_code == 200, first.text
+    old_id = first.json()["order_id"]
+    assert old_id in _job_ids()
+    forced = _work(client, tid, force=True)
+    assert forced.status_code == 200, forced.text
+    new_id = forced.json()["order_id"]
+    from bson import ObjectId
+
+    old = mongo["scheduled_tasks"].find_one({"_id": ObjectId(old_id)})
+    assert old["enabled"] is False
+    assert old["last_status"] == "superseded"
+    assert old["completed_at"] is not None
+    assert old_id not in _job_ids()
+    new = mongo["scheduled_tasks"].find_one({"_id": ObjectId(new_id)})
+    assert new["last_status"] == "dispatched"
+    assert len(dispatch["calls"]) == 1
+    assert t.get_ticket(tid)["related_order_id"] == new_id
+
+
+def test_force_scheduled_over_scheduled_supersedes_old(client, mongo, dispatch):
+    tid = str(_discord()["_id"])
+    old_id = _work(client, tid, run_at=_future_iso(3)).json()["order_id"]
+    r = _work(client, tid, run_at=_future_iso(5), force=True)
+    assert r.status_code == 200, r.text
+    new_id = r.json()["order_id"]
+    jobs = _job_ids()
+    assert new_id in jobs and old_id not in jobs
+    from bson import ObjectId
+
+    assert mongo["scheduled_tasks"].find_one({"_id": ObjectId(new_id)})["enabled"] is True
+    assert mongo["scheduled_tasks"].find_one({"_id": ObjectId(old_id)})["last_status"] == "superseded"
+
+
+def test_supersede_work_order_rules(mongo):
+    from app.ticket_work import supersede_work_order
+
+    def ins(**kw):
+        doc = {"name": "o", "enabled": True, "ticket_id": "T1", "run_at": datetime.now(UTC), "cron_expr": ""}
+        doc.update(kw)
+        return str(mongo["scheduled_tasks"].insert_one(doc).inserted_id)
+
+    with patch("app.scheduler.reload_schedules") as reload:
+        assert supersede_work_order("", "T1") is False
+        assert supersede_work_order("not-an-id", "T1") is False
+        other = ins(ticket_id="T2")
+        assert supersede_work_order(other, "T1") is False
+        done = ins(enabled=False)
+        assert supersede_work_order(done, "T1") is False
+        reload.assert_not_called()
+        live = ins()
+        assert supersede_work_order(live, "T1") is True
+        reload.assert_called_once()
+        assert supersede_work_order(live, "T1") is False  # idempotent
+    from bson import ObjectId
+
+    doc = mongo["scheduled_tasks"].find_one({"_id": ObjectId(live)})
+    assert doc["enabled"] is False and doc["last_status"] == "superseded" and doc["completed_at"] is not None
+    assert mongo["scheduled_tasks"].find_one({"_id": ObjectId(other)})["enabled"] is True
+
+
+def test_supersede_error_after_dispatch_does_not_fail_request(client, mongo, dispatch, monkeypatch):
+    from app.routers import tickets as tickets_router
+
+    def boom(order_id, ticket_id):
+        raise RuntimeError("db hiccup")
+
+    tid = str(_discord()["_id"])
+    assert _work(client, tid, run_at=_future_iso()).status_code == 200
+    monkeypatch.setattr(tickets_router, "supersede_work_order", boom)
+    r = _work(client, tid, force=True)
+    assert r.status_code == 200, r.text
+    assert len(dispatch["calls"]) == 1
+
+
+def test_claim_generic_exception_deletes_order_and_propagates(client, mongo, dispatch, monkeypatch):
+    def broken(*a, **kw):
+        raise RuntimeError("claim exploded")
+
+    monkeypatch.setattr(t, "claim_ticket_for_work", broken)
+    tid = str(_discord()["_id"])
+    with pytest.raises(RuntimeError, match="claim exploded"):
+        _work(client, tid)
+    assert _orders(mongo) == []
+    assert dispatch["calls"] == []
+
+
+@pytest.mark.parametrize("concurrent", ["waiting_owner", "resolved"])
+def test_rollback_does_not_clobber_concurrent_status_change(client, mongo, dispatch, concurrent):
+    tid = str(_discord()["_id"])
+    dispatch["hook"] = lambda: t.set_status(tid, concurrent, note="agent was fast")
+    dispatch["status"] = "failed"
+    r = _work(client, tid)
+    assert r.status_code == 502
+    doc = t.get_ticket(tid)
+    assert doc["status"] == concurrent
+    assert doc["history"][-1]["kind"] == "work_failed"
+    assert _orders(mongo) == []
+
+
+@pytest.mark.parametrize("status", ["resolved", "closed"])
+def test_patch_done_supersedes_pending_work_order(client, mongo, dispatch, status):
+    tid = str(_discord()["_id"])
+    order_id = _work(client, tid, run_at=_future_iso()).json()["order_id"]
+    r = client.patch(f"/api/tickets/{tid}", json={"status": status, "note": "done"}, headers=H)
+    assert r.status_code == 200, r.text
+    from bson import ObjectId
+
+    order = mongo["scheduled_tasks"].find_one({"_id": ObjectId(order_id)})
+    assert order["enabled"] is False and order["last_status"] == "superseded"
+    assert order_id not in _job_ids()
+
+
+def test_patch_non_done_status_keeps_pending_work_order(client, mongo, dispatch):
+    tid = str(_discord()["_id"])
+    order_id = _work(client, tid, run_at=_future_iso()).json()["order_id"]
+    assert client.patch(f"/api/tickets/{tid}", json={"status": "waiting_owner"}, headers=H).status_code == 200
+    from bson import ObjectId
+
+    assert mongo["scheduled_tasks"].find_one({"_id": ObjectId(order_id)})["enabled"] is True
+    assert order_id in _job_ids()

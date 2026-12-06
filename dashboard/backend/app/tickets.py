@@ -280,8 +280,9 @@ def unlink_work_order(
     """Undo link_work_order after a failed dispatch: restore status/related_order_id exactly.
 
     With failed_order_id, only restores while that order is still the linked one
-    (a concurrent forced rework wins), removes its 'work' history entry and
-    records a 'work_failed' entry instead.
+    AND the ticket is still in_progress (a concurrent forced rework or a status
+    change made meanwhile wins), removes its 'work' history entry; a
+    'work_failed' entry is always recorded.
     """
     oid = _oid(ticket_id)
     now = datetime.now(UTC)
@@ -289,9 +290,10 @@ def unlink_work_order(
     update: dict = {"$set": {"status": previous_status, "related_order_id": previous_order_id, "updated_at": now}}
     if failed_order_id:
         query["related_order_id"] = failed_order_id
+        query["status"] = TicketStatus.IN_PROGRESS.value
         update["$pull"] = {"history": {"kind": "work", "order_id": failed_order_id}}
-    res = db.tickets_col().update_one(query, update)
-    if failed_order_id and res.matched_count:
+    db.tickets_col().update_one(query, update)
+    if failed_order_id:
         text = f"Work order {failed_order_id} failed to dispatch" + (f": {note}" if note else "")
         db.tickets_col().update_one(
             {"_id": oid},

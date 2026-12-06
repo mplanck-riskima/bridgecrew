@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 
+from bson import ObjectId
+from bson.errors import InvalidId
+
+from app import db, scheduler as sched
 from app.ticket_dispatch import clean_client_text
+
+log = logging.getLogger(__name__)
 
 PROMPT_LIMIT = 1500  # leaves room for _run_task's mention + markers under Discord's 2000
 EXCERPT_LIMIT = 1200
@@ -32,6 +39,29 @@ def _excerpt(ticket: dict, limit: int) -> str:
     if len(text) > limit:
         text = text[: max(limit - 3, 0)] + "..." if limit > 3 else ""
     return text
+
+
+def supersede_work_order(order_id: str, ticket_id: str) -> bool:
+    """Disable a still-pending work order for this ticket so it never fires.
+
+    Only touches an order that is enabled AND whose ticket_id matches. Sets
+    enabled=False, completed_at=now, last_status="superseded" and reloads the
+    scheduler when it changed something. Returns whether it changed.
+    """
+    if not order_id:
+        return False
+    try:
+        oid = ObjectId(str(order_id))
+    except (InvalidId, TypeError):
+        return False
+    res = db.orders_col().update_one(
+        {"_id": oid, "enabled": True, "ticket_id": ticket_id},
+        {"$set": {"enabled": False, "completed_at": datetime.now(UTC), "last_status": "superseded"}},
+    )
+    if res.modified_count:
+        sched.reload_schedules()
+        return True
+    return False
 
 
 def build_work_prompt(ticket: dict) -> str:
