@@ -17,14 +17,23 @@ DISCORD_LIMIT = 2000
 _pending: dict[str, asyncio.Task] = {}
 
 
+def _clean(text, limit: int | None = None) -> str:
+    """Neutralise client-controlled text: brackets (bot markers) and Discord mentions."""
+    t = str(text or "")
+    if limit is not None:
+        t = t[:limit]
+    t = t.replace("[", "［").replace("]", "］")  # fullwidth brackets
+    return t.replace("@", "@​")  # also defuses <@id> / <@&id> / @everyone
+
+
 def build_prompt(ticket: dict, bot_id: str) -> str:
     tid = str(ticket["_id"])
     reporter = ticket.get("reporter") or {}
     mention = f"<@{bot_id}> " if bot_id else ""
     project_id = ticket.get("project_id", "")
     head = (
-        f"{mention}New client ticket {tid} from {reporter.get('name') or 'unknown'} "
-        f"({reporter.get('phone') or 'unknown'}) via WhatsApp {ticket.get('source_type', 'dm')}.\n\n"
+        f"{mention}New client ticket {tid} from {_clean(reporter.get('name'), 64) or 'unknown'} "
+        f"({_clean(reporter.get('phone'), 64) or 'unknown'}) via WhatsApp {ticket.get('source_type', 'dm')}.\n\n"
         "Message:\n"
     )
     tail = (
@@ -37,11 +46,11 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
         "Never invent fixes or promise timelines you can't keep."
         f"\n\n[order]\n[scheduled-project:{project_id}]"
     )
-    room = DISCORD_LIMIT - len(head) - len(tail)
-    body = ticket.get("body") or ""
-    if len(body) > room:
-        body = body[: max(room - 3, 0)] + "..."
-    return head + body + tail
+    core = head + _clean(ticket.get("body"))
+    room = DISCORD_LIMIT - len(tail)
+    if len(core) > room:
+        core = core[: max(room - 3, 0)] + "..."
+    return core + tail
 
 
 async def dispatch_now(ticket_id: str) -> str:
