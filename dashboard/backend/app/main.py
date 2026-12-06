@@ -16,7 +16,7 @@ from app import scheduler as sched
 from app import ticket_dispatch
 from app.config import settings
 from app.middleware.user_auth import require_auth
-from app.routers import activity, auth, costs, features, maintainers, orders, projects, prompts, tickets, whatsapp
+from app.routers import activity, auth, costs, features, maintainers, notice, orders, projects, prompts, tickets, whatsapp
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -69,6 +69,9 @@ async def health():
 app.include_router(auth.router, prefix="/api")
 # Public WhatsApp webhook (authenticated by X-Hub-Signature-256 / verify token)
 app.include_router(whatsapp.router, prefix="/api")
+
+# External notice endpoint — authenticated by its own dedicated NOTICE_API_KEY
+app.include_router(notice.router, prefix="/api")
 
 # Dashboard + bot API routes — protected by require_auth
 _auth = [Depends(require_auth)]
