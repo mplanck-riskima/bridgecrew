@@ -6,7 +6,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import bridgecrew_client
+from core import bridgecrew_client, mcp_client
+from core.agents import session_feature_kwargs
 from core.state import load_project_state
 from discord_cogs import captains_only
 from discord_cogs._resolve import resolve_project
@@ -28,6 +29,29 @@ class TicketCog(commands.Cog):
                 text, ephemeral=ephemeral, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as e:
             log.warning("Failed to reply to /create-ticket: %s", e)
+
+    async def _thread_feature(self, project_dir, channel_id: int) -> str:
+        """The thread's open feature, or "" (never blocks filing the ticket)."""
+        try:
+            agent = self.bot.project_manager.get_agent_by_thread(channel_id)
+            agent_id = agent.thread_id if agent is not None else None
+            state = load_project_state(project_dir, agent_id)
+            name = ""
+            if state.get("default_session_id"):
+                found = await mcp_client.get_session_feature(
+                    project_dir, state["default_session_id"],
+                    **await session_feature_kwargs(project_dir, agent_id))
+                name = (found or {}).get("name", "")
+            name = name or state.get("active_feature_name") or (agent.feature_name if agent else "") or ""
+            # The dashboard rejects these: the name ends up inside an order marker
+            if not name or len(name) > 100 or any(c in name for c in "[]" + chr(10) + chr(13)):
+                return ""
+            features = await mcp_client.get_features(project_dir)
+            is_open = any(f.get("name") == name and f.get("status") != "completed" for f in features)
+            return name if is_open else ""
+        except Exception:
+            log.warning("Could not resolve the thread's feature", exc_info=True)
+            return ""
 
     @app_commands.command(name="create-ticket", description="Create a backlog ticket for this project")
     @app_commands.describe(
@@ -58,6 +82,7 @@ class TicketCog(commands.Cog):
             await self._reply(interaction, "This project isn't linked to the dashboard yet, so tickets can't be created.")
             return
 
+        feature = await self._thread_feature(project_dir, interaction.channel.id)
         ticket = await asyncio.to_thread(
             bridgecrew_client.create_ticket,
             project_id,
@@ -65,6 +90,7 @@ class TicketCog(commands.Cog):
             description,
             str(project.thread_id),
             interaction.user.display_name,
+            *([feature] if feature else []),
         )
         if ticket is None:
             await self._reply(interaction, "Couldn't create the ticket (dashboard unreachable or rejected it). Nothing was saved.")

@@ -363,6 +363,7 @@ def create_ticket(
     description: str,
     discord_channel_id: str,
     reporter_name: str,
+    feature_name: str = "",
 ) -> dict | None:
     """Create a backlog ticket in the dashboard. Returns the ticket JSON or None."""
     if not _enabled():
@@ -377,6 +378,7 @@ def create_ticket(
                 "description": description,
                 "discord_channel_id": discord_channel_id,
                 "reporter_name": reporter_name,
+                **({"feature_name": feature_name} if feature_name else {}),
             },
             timeout=10,
         )
