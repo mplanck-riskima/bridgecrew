@@ -126,7 +126,9 @@ async def update_order(order_id: str, body: OrderUpdate) -> dict:
         raw = patch["run_at"].strip()
         if raw:
             new_run_at = _parse_run_at_or_422(raw)
-            if new_run_at < now - timedelta(seconds=60):
+            old_run_at = as_utc(existing.get("run_at"))
+            unchanged = old_run_at is not None and abs(new_run_at - old_run_at) < timedelta(milliseconds=1)
+            if not unchanged and new_run_at < now - timedelta(seconds=60):
                 raise HTTPException(status_code=422, detail="run_at is in the past")
         updates["run_at"] = new_run_at
     if "cron_expr" in patch:
@@ -136,9 +138,9 @@ async def update_order(order_id: str, body: OrderUpdate) -> dict:
     if bool((merged.get("cron_expr") or "").strip()) == bool(merged.get("run_at")):
         raise HTTPException(status_code=422, detail="Exactly one of cron_expr or run_at must be set")
 
-    if patch.get("enabled") is True and existing.get("completed_at"):
+    if patch.get("enabled") is True and (existing.get("completed_at") or existing.get("last_status") == "missed"):
         if new_run_at is None or new_run_at <= now:
-            raise HTTPException(status_code=422, detail="Order already completed: set a new run_at in the future to re-enable")
+            raise HTTPException(status_code=422, detail="Order already completed or missed: set a new run_at in the future to re-enable")
         updates["completed_at"] = None
         updates["last_status"] = "unknown"
         updates["last_run"] = None
@@ -165,17 +167,31 @@ async def delete_order(order_id: str) -> None:
 async def _run_task(task: dict) -> tuple[str, str]:
     """Core dispatch logic shared by manual trigger and the scheduler.
 
-    A one-off order (``run_at``) is completed after any run, even when dispatch
-    failed or was skipped: disabled, ``completed_at`` set, ``last_status`` = status.
+    An enabled one-off order (``run_at``) is claimed (disabled, ``completed_at`` set)
+    atomically BEFORE dispatch; a lost claim returns ("skipped", "already claimed").
+    After any outcome ``last_run``/``last_status`` are recorded.
     Returns (status, detail).
     """
-    status, detail = await _dispatch_task(task)
-    if is_one_off(task):
+    one_off = is_one_off(task)
+    claimed = False
+    if one_off and task.get("enabled"):
+        # Claim before dispatch (at-most-once): disabling first means a concurrent
+        # run or a reload_schedules() mid-dispatch cannot fire this order again.
         now = datetime.now(UTC)
-        orders_col().update_one(
-            {"_id": task["_id"]},
-            {"$set": {"enabled": False, "completed_at": now, "last_run": now, "last_status": status}},
+        claim = orders_col().find_one_and_update(
+            {"_id": task["_id"], "enabled": True},
+            {"$set": {"enabled": False, "completed_at": now}},
         )
+        if claim is None:
+            return "skipped", "already claimed"
+        claimed = True
+    status, detail = await _dispatch_task(task)
+    if one_off:
+        now = datetime.now(UTC)
+        fields = {"last_run": now, "last_status": status}
+        if not claimed and not task.get("completed_at"):
+            fields["completed_at"] = now
+        orders_col().update_one({"_id": task["_id"]}, {"$set": fields})
     return status, detail
 
 

@@ -232,4 +232,82 @@ def test_trigger_completed_one_off_runs_and_stays_disabled(client, mongo, monkey
     r = client.post(f"/api/orders/{oid}/trigger", headers=H)
     assert r.status_code == 200 and r.json()["status"] == "dispatched"
     doc = mongo["scheduled_tasks"].find_one({"_id": oid})
-    assert doc["enabled"] is False and doc["completed_at"] > done.replace(tzinfo=None)
+    assert doc["enabled"] is False and doc["last_run"] is not None
+    assert doc["last_status"] == "dispatched"
+
+
+# --- claim-before-dispatch / review fixes -----------------------------------
+
+@pytest.mark.asyncio
+async def test_concurrent_claim_only_one_posts(mongo, monkeypatch):
+    import asyncio
+
+    from app.routers import orders
+
+    calls = []
+
+    async def fake_dispatch(channel_id, content, suppress_mentions=False):
+        calls.append(content)
+        await asyncio.sleep(0.01)
+        return "dispatched", ""
+
+    async def fake_bot_id():
+        return ""
+
+    monkeypatch.setattr(orders, "_dispatch_to_discord", fake_dispatch)
+    monkeypatch.setattr(orders, "_get_bot_id", fake_bot_id)
+    oid = _insert(mongo, run_at=datetime.now(UTC))
+    task = mongo["scheduled_tasks"].find_one({"_id": oid})
+    r1, r2 = await asyncio.gather(orders._run_task(dict(task)), orders._run_task(dict(task)))
+    assert len(calls) == 1
+    assert sorted([r1[0], r2[0]]) == ["dispatched", "skipped"]
+    doc = mongo["scheduled_tasks"].find_one({"_id": oid})
+    assert doc["enabled"] is False and doc["completed_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_reload_mid_dispatch_leaves_no_job(client, mongo, monkeypatch):
+    from app.routers import orders
+    from app.scheduler import reload_schedules
+
+    seen = {}
+
+    async def fake_dispatch(channel_id, content, suppress_mentions=False):
+        reload_schedules()
+        seen["ids"] = _job_ids()
+        return "dispatched", ""
+
+    async def fake_bot_id():
+        return ""
+
+    monkeypatch.setattr(orders, "_dispatch_to_discord", fake_dispatch)
+    monkeypatch.setattr(orders, "_get_bot_id", fake_bot_id)
+    oid = _insert(mongo, run_at=datetime.now(UTC) - timedelta(seconds=5))
+    task = mongo["scheduled_tasks"].find_one({"_id": oid})
+    await orders._run_task(task)
+    assert str(oid) not in seen["ids"]
+
+
+def test_unchanged_past_run_at_put_on_completed_one_off_ok(client, mongo):
+    past = datetime.now(UTC) - timedelta(days=1)
+    oid = _insert(mongo, run_at=past, enabled=False, completed_at=past, last_status="dispatched")
+    iso = client.get("/api/orders", headers=H).json()[0]["run_at"]
+    r = client.put(f"/api/orders/{oid}", json={"name": "renamed", "run_at": iso, "enabled": False}, headers=H)
+    assert r.status_code == 200 and r.json()["name"] == "renamed"
+
+
+def test_reload_disables_enabled_one_off_that_already_ran(client, mongo):
+    from app.scheduler import reload_schedules
+
+    oid = _insert(mongo, run_at=datetime.now(UTC) + timedelta(minutes=5), last_run=datetime.now(UTC))
+    reload_schedules()
+    doc = mongo["scheduled_tasks"].find_one({"_id": oid})
+    assert doc["enabled"] is False and doc["completed_at"] is not None
+    assert str(oid) not in _job_ids()
+
+
+def test_enable_missed_one_off_requires_future_run_at(client, mongo):
+    oid = _insert(mongo, run_at=datetime.now(UTC) - timedelta(hours=3), enabled=False, last_status="missed")
+    assert client.put(f"/api/orders/{oid}", json={"enabled": True}, headers=H).status_code == 422
+    r = client.put(f"/api/orders/{oid}", json={"enabled": True, "run_at": _future()}, headers=H)
+    assert r.status_code == 200 and r.json()["last_status"] == "unknown"

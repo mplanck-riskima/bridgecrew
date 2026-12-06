@@ -81,13 +81,19 @@ def reload_schedules() -> None:
         task_id = str(task["_id"])
         run_at = as_utc(task.get("run_at"))
         if run_at is not None:
+            if task.get("last_run") is not None or task.get("completed_at") is not None:
+                # Already ran: never re-add a job; make the DB state consistent.
+                fix = {"enabled": False}
+                if task.get("completed_at") is None:
+                    fix["completed_at"] = as_utc(task["last_run"])
+                orders_col().update_one({"_id": task["_id"]}, {"$set": fix})
+                continue
             if run_at < datetime.now(UTC) - timedelta(hours=1):
-                if task.get("last_run") is None:
-                    orders_col().update_one(
-                        {"_id": task["_id"]},
-                        {"$set": {"last_status": "missed", "enabled": False}},
-                    )
-                    log.warning("One-off order '%s' missed its run time %s", task.get("name"), run_at)
+                orders_col().update_one(
+                    {"_id": task["_id"]},
+                    {"$set": {"last_status": "missed", "enabled": False}},
+                )
+                log.warning("One-off order '%s' missed its run time %s", task.get("name"), run_at)
                 continue
             scheduler.add_job(
                 _fire_task,
