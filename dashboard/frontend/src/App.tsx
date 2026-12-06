@@ -8,6 +8,7 @@ import ProjectDetail from "./pages/ProjectDetail";
 import Projects from "./pages/Projects";
 import Prompts from "./pages/Prompts";
 import Orders from "./pages/Orders";
+import Tickets from "./pages/Tickets";
 
 export default function App() {
   return (
@@ -25,6 +26,7 @@ export default function App() {
         <Route path="projects/:id" element={<ProjectDetail />} />
         <Route path="prompts" element={<Prompts />} />
         <Route path="orders" element={<Orders />} />
+        <Route path="tickets" element={<Tickets />} />
         <Route path="costs" element={<Costs />} />
       </Route>
     </Routes>

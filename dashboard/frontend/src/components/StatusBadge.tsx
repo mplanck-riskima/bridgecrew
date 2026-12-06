@@ -19,6 +19,17 @@ const COLORS: Record<string, string> = {
   paused:            "bg-lcars-amber/20 border border-lcars-amber text-lcars-amber",
   abandoned:         "bg-lcars-panel border border-lcars-border text-lcars-muted",
   archived:          "bg-lcars-panel border border-lcars-border text-lcars-muted",
+  // Tickets and reply drafts
+  backlog:           "bg-lcars-panel border border-lcars-muted text-lcars-muted",
+  new:               "bg-lcars-orange/20 border border-lcars-orange text-lcars-orange",
+  triaged:           "bg-lcars-purple/20 border border-lcars-purple text-lcars-purple",
+  waiting_owner:     "bg-lcars-amber/20 border border-lcars-amber text-lcars-amber",
+  resolved:          "bg-lcars-green/20 border border-lcars-green text-lcars-green",
+  closed:            "bg-lcars-panel border border-lcars-border text-lcars-muted",
+  approved:          "bg-lcars-blue/20 border border-lcars-blue text-lcars-cyan",
+  sending:           "bg-lcars-blue/20 border border-lcars-blue text-lcars-cyan",
+  send_unknown:      "bg-lcars-red/20 border border-lcars-red text-lcars-red",
+  sent:              "bg-lcars-green/20 border border-lcars-green text-lcars-green",
 };
 
 interface Props {
