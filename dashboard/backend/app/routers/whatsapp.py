@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pymongo.errors import DuplicateKeyError
 
 from app import db, tickets
@@ -120,14 +120,29 @@ async def _handle(msg: InboundMessage) -> None:
     except DuplicateKeyError:
         return
 
+    try:
+        ticket_id = await _route(msg)
+    except Exception:
+        # Release the claim so a redelivery can be processed.
+        db.whatsapp_messages_col().delete_one({"wa_message_id": msg.wa_message_id})
+        raise
+    if ticket_id:
+        try:
+            schedule_dispatch(ticket_id)
+        except Exception:
+            log.exception("schedule_dispatch failed for ticket %s", ticket_id)
+
+
+async def _route(msg: InboundMessage) -> str | None:
+    """Create/append the ticket for a message; returns its id, or None if no ticket."""
     text = (msg.text or "").strip()
     if msg.msg_type != "text" or not any(c.isalnum() for c in text):
-        return
+        return None
 
     channel = tickets.resolve_channel(msg.external_id)
     if channel is None:
         await _notify_unmapped(msg)
-        return
+        return None
 
     project_id = channel["project_id"]
     open_ticket = tickets.find_open_ticket(project_id, msg.external_id, msg.sender_phone, msg.timestamp)
@@ -147,11 +162,11 @@ async def _handle(msg: InboundMessage) -> None:
             at=msg.timestamp,
         )
         ticket_id = str(doc["_id"])
-    schedule_dispatch(ticket_id)
+    return ticket_id
 
 
 @router.post("/whatsapp/webhook")
-async def receive_webhook(request: Request) -> dict:
+async def receive_webhook(request: Request):
     if not settings.WHATSAPP_APP_SECRET:
         raise HTTPException(status_code=503, detail="WhatsApp webhook not configured")
     raw = await request.body()
@@ -161,9 +176,14 @@ async def receive_webhook(request: Request) -> dict:
         payload = json.loads(raw)
     except ValueError:
         return {"status": "ok"}
+    failed = False
     for msg in parse_events(payload):
         try:
             await _handle(msg)
         except Exception:
+            failed = True
             log.exception("Failed handling WhatsApp message %s", msg.wa_message_id)
+    if failed:
+        # Non-2xx so Meta redelivers; successful messages dedupe on retry.
+        return JSONResponse({"status": "error"}, status_code=500)
     return {"status": "ok"}

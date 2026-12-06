@@ -209,3 +209,52 @@ def test_closed_ticket_not_redispatched_new_ticket_created(client, mongo, dispat
     assert mongo["tickets"].count_documents({}) == 2
     assert dispatch.call_count == 2
     assert dispatch.call_args_list[1].args[0] != str(first["_id"])
+
+
+def test_handling_failure_returns_500_releases_dedupe_and_retry_creates_ticket(client, mongo, dispatch):
+    _map()
+    payload = _payload([_msg()])
+    with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=RuntimeError("mongo down")):
+        r = _post(client, payload)
+    assert r.status_code == 500
+    assert mongo["whatsapp_messages"].count_documents({}) == 0
+    assert mongo["tickets"].count_documents({}) == 0
+    dispatch.assert_not_called()
+    assert _post(client, payload).status_code == 200
+    assert mongo["tickets"].count_documents({}) == 1
+    assert dispatch.call_count == 1
+
+
+def test_batch_partial_failure_500_then_retry_completes_without_duplicates(client, mongo, dispatch):
+    _map()
+    _map("15559999")
+    payload = _payload(
+        [_msg("wamid.A", text="alpha"), _msg("wamid.B", frm="15559999", text="beta")],
+        contacts=[{"wa_id": "15551234", "profile": {"name": "Ann"}}, {"wa_id": "15559999", "profile": {"name": "Bo"}}],
+    )
+    real = tickets.create_ticket
+
+    def flaky(**kw):
+        if kw["wa_message_id"] == "wamid.B":
+            raise RuntimeError("boom")
+        return real(**kw)
+
+    with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=flaky):
+        assert _post(client, payload).status_code == 500
+    assert mongo["tickets"].count_documents({}) == 1
+    assert _post(client, payload).status_code == 200
+    assert mongo["tickets"].count_documents({}) == 2
+    assert mongo["tickets"].count_documents({"title": "alpha"}) == 1
+    assert mongo["tickets"].count_documents({"title": "beta"}) == 1
+
+
+def test_unparseable_json_with_valid_signature_returns_200(client, mongo):
+    raw = b"{not json"
+    r = client.post(URL, content=raw, headers={"X-Hub-Signature-256": _sig(raw)})
+    assert r.status_code == 200
+
+
+def test_notice_failure_does_not_cause_500(client, mongo, dispatch):
+    with patch("app.routers.whatsapp._dispatch_to_discord", new=AsyncMock(side_effect=RuntimeError("discord"))):
+        assert _post(client, _payload([_msg()])).status_code == 200
+    assert mongo["whatsapp_messages"].count_documents({}) == 1
