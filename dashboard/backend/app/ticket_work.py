@@ -9,7 +9,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 
 from app import db, scheduler as sched
-from app.ticket_dispatch import clean_client_text
+from app.ticket_dispatch import FEATURE_HINT, clean_client_text
 
 log = logging.getLogger(__name__)
 
@@ -79,5 +79,7 @@ def build_work_prompt(ticket: dict) -> str:
         "- Do not message the client on WhatsApp unless the owner asks.\n"
         "- This one-time order will not run again; do not delete it."
     )
+    if not ticket.get("feature_name"):
+        instructions += f"\n{FEATURE_HINT}"
     room = min(EXCERPT_LIMIT, PROMPT_LIMIT - len(head) - len(instructions))
     return head + _excerpt(ticket, room) + instructions

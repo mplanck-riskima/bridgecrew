@@ -46,6 +46,9 @@ def _first_dispatch(ticket: dict) -> bool:
     return ticket.get("status") == TicketStatus.NEW.value and ticket.get("last_dispatched_at") is None
 
 
+FEATURE_HINT = "- This ticket has no feature. If one clearly applies, set it with update_ticket(feature_name=...)."
+
+
 def build_prompt(ticket: dict, bot_id: str) -> str:
     tid = str(ticket["_id"])
     reporter = ticket.get("reporter") or {}
@@ -61,6 +64,7 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
         f"Ticket title: {clean_client_text(ticket.get('title'), 80)}\n\n"
         "Messages (oldest first):\n"
     )
+    hint = "" if ticket.get("feature_name") else f"\n{FEATURE_HINT}"
     tail = (
         "\n\nChoose one:\n"
         "1. Fix it in place now.\n"
@@ -69,6 +73,7 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
         "Record the outcome with `update_ticket`. Replies to DMs are sent immediately; "
         "replies to groups become drafts that need owner approval. "
         "Never invent fixes or promise timelines you can't keep."
+        f"{hint}"
         f"\n\n[order]\n[scheduled-project:{project_id}]"
     )
     msgs = new_messages(ticket)

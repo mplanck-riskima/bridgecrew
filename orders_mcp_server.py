@@ -156,16 +156,19 @@ def get_ticket(ticket_id: str) -> dict:
 
 
 @mcp.tool()
-def create_ticket(project_id: str, title: str, description: str = "", discord_channel_id: str = "") -> dict:
+def create_ticket(project_id: str, title: str, description: str = "", discord_channel_id: str = "",
+                  feature_name: str = "") -> dict:
     """File a BACKLOG ticket for a project (reporter is recorded as "claude").
 
     discord_channel_id is the project's Discord thread. If unknown, leave it
     empty and pass it to work_ticket later (the dashboard can often work it out
-    from earlier tickets/mappings). Returns the ticket plus ok=True.
+    from earlier tickets/mappings). feature_name is the project feature this
+    belongs to, if clear. Returns the ticket plus ok=True.
     """
     return _api_with_body("post", "/api/tickets", sends=False, json={
         "project_id": project_id, "title": title, "description": description,
         "discord_channel_id": discord_channel_id, "reporter_name": "claude",
+        **({"feature_name": feature_name} if feature_name else {}),
     })
 
 
@@ -206,14 +209,15 @@ def work_ticket(ticket_id: str, run_at: str = "", force: bool = False, discord_c
 
 
 @mcp.tool()
-def update_ticket(ticket_id: str, status: str = "", note: str = "", related_order_id: str = "") -> dict:
-    """Update a ticket's status, add a note, or link a related order. Empty args are left unchanged.
+def update_ticket(ticket_id: str, status: str = "", note: str = "", related_order_id: str = "",
+                  feature_name: str = "") -> dict:
+    """Update a ticket's status, feature or notes, or link a related order. Empty args are left unchanged.
 
     Notes are internal history, not customer-facing. Setting status to backlog
     or waiting_owner cancels a pending scheduled work order.
     """
     body = {k: v for k, v in (("status", status), ("note", note),
-                              ("related_order_id", related_order_id)) if v}
+                              ("related_order_id", related_order_id), ("feature_name", feature_name)) if v}
     return _api("patch", f"/api/tickets/{ticket_id}", json=body)
 
 
