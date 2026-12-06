@@ -14,7 +14,7 @@ import {
   resultLabel,
   stateLabel,
   toCreatePayload,
-  toUpdatePayload,
+  toSavePayload,
 } from "@/lib/orders";
 import type { OrderForm } from "@/lib/orders";
 import { formatPacific, minPacificLocal } from "@/lib/pacific";
@@ -78,7 +78,8 @@ function OrderEditor({ id }: { id?: string }) {
   const save = () =>
     action.mutate(async () => {
       if (order) {
-        store(await api.updateOrder(order.id, toUpdatePayload(form, order)));
+        const latest = (await api.getOrders()).find((o) => o.id === order.id) ?? order;
+        store(await api.updateOrder(order.id, toSavePayload(edits, latest)));
         setEdits({});
         setMessage("Saved");
       } else {

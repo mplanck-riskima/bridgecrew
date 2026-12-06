@@ -158,6 +158,11 @@ export function toUpdatePayload(form: OrderForm, original: Order): Partial<Order
   return revive ? { ...payload, enabled: true } : payload;
 }
 
+/** The user's edits applied to the newest copy of the order, which may have run or changed since it was shown. */
+export function toSavePayload(edits: Partial<OrderForm>, latest: Order): Partial<Order> {
+  return toUpdatePayload({ ...formFromOrder(latest), ...edits }, latest);
+}
+
 export function pickProject(form: OrderForm, projectId: string, projects: Project[]): OrderForm {
   const channelOf = (id: string) => projects.find((p) => p.project_id === id)?.discord_channel_id ?? "";
   const next = channelOf(projectId);

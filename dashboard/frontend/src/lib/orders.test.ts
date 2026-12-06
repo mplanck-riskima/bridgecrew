@@ -11,6 +11,7 @@ import {
   scheduleLabel,
   stateLabel,
   toCreatePayload,
+  toSavePayload,
   toUpdatePayload,
 } from "./orders";
 import type { Order, Project } from "./types";
@@ -148,6 +149,15 @@ describe("form", () => {
     expect(toUpdatePayload({ ...formFromOrder(o), run_at_local: "2027-01-01T09:00" }, o)).toMatchObject({
       enabled: true,
       run_at: "2027-01-01T09:00",
+    });
+  });
+
+  it("saving builds on the latest copy: an order that just ran is revived, untouched fields kept", () => {
+    const latest = once("a", { enabled: false, completed_at: at(-0.01), prompt: "changed elsewhere" });
+    expect(toSavePayload({ run_at_local: "2027-01-01T09:00" }, latest)).toMatchObject({
+      enabled: true,
+      run_at: "2027-01-01T09:00",
+      prompt: "changed elsewhere",
     });
   });
 
