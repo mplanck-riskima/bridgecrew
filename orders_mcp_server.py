@@ -43,14 +43,21 @@ def list_orders() -> list[dict]:
 def create_order(
     name: str,
     prompt: str,
-    cron_expr: str,
+    cron_expr: str = "",
     project_id: str = "",
     discord_channel_id: str = "",
     prompt_template_id: str = "",
     feature_name: str = "",
     enabled: bool = True,
+    run_at: str = "",
 ) -> dict:
-    """Create a new scheduled order.
+    """Create a new scheduled order (recurring via cron_expr, or one-time via run_at).
+
+    Provide exactly one of cron_expr or run_at.
+    run_at is a one-time datetime; a naive value such as "2026-12-10T09:00" is
+    interpreted as Pacific time (America/Los_Angeles); a trailing Z or UTC
+    offset is taken as that exact instant. One-time orders disable themselves
+    after running and are kept as history.
 
     Call list_projects() and list_personas() first to look up IDs.
     cron_expr must be a 5-field cron expression (minute hour day month weekday).
@@ -59,7 +66,7 @@ def create_order(
     """
     return _api("post", "/api/orders", json={
         "name": name, "prompt": prompt, "cron_expr": cron_expr,
-        "project_id": project_id, "discord_channel_id": discord_channel_id,
+        "run_at": run_at, "project_id": project_id, "discord_channel_id": discord_channel_id,
         "prompt_template_id": prompt_template_id,
         "feature_name": feature_name, "enabled": enabled,
     })
@@ -145,6 +152,46 @@ def list_tickets(project_id: str = "", status: str = "") -> list[dict]:
 def get_ticket(ticket_id: str) -> dict:
     """Return one ticket with its messages, notes and reply drafts."""
     return _api("get", f"/api/tickets/{ticket_id}")
+
+
+@mcp.tool()
+def create_ticket(project_id: str, title: str, description: str = "", discord_channel_id: str = "") -> dict:
+    """File a BACKLOG ticket for a project (reporter is recorded as "claude").
+
+    discord_channel_id is the project's Discord thread. If unknown, leave it
+    empty and pass it to work_ticket later (the dashboard can often work it out
+    from earlier tickets/mappings). Returns the ticket plus ok=True.
+    """
+    return _api_with_body("post", "/api/tickets", sends=False, json={
+        "project_id": project_id, "title": title, "description": description,
+        "discord_channel_id": discord_channel_id, "reporter_name": "claude",
+    })
+
+
+@mcp.tool()
+def work_ticket(ticket_id: str, run_at: str = "", force: bool = False, discord_channel_id: str = "") -> dict:
+    """Have an agent work a ticket by creating a one-time order in the project's Discord thread.
+
+    With no run_at the order posts immediately (this is how the agent fixes a
+    ticket "now"). With a future run_at (naive = Pacific time, e.g.
+    "2026-12-10T09:00") it is scheduled. If a scheduled run later fails or is
+    missed the ticket stays in_progress; use force=True to re-run it.
+    Returns {order_id, scheduled_for, ticket, ok=True}. Errors are returned as
+    {"ok": False, "status_code": N, ...}: 409 = already being worked (or the
+    ticket is resolved/closed), 422 = no Discord thread found (pass
+    discord_channel_id) or invalid/past run_at, 502 = immediate dispatch to
+    Discord failed (nothing was changed).
+    The work agent should call update_ticket(status="resolved"|"waiting_owner")
+    when done; get_ticket returns the exact ticket text.
+    """
+    body: dict = {}
+    if run_at:
+        body["run_at"] = run_at
+    if force:
+        body["force"] = True
+    if discord_channel_id:
+        body["discord_channel_id"] = discord_channel_id
+    return _api_with_body("post", f"/api/tickets/{ticket_id}/work", sends=False, json=body)
 
 
 @mcp.tool()
