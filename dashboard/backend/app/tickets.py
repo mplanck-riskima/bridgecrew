@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from bson import ObjectId
@@ -159,3 +160,99 @@ def add_note(ticket_id: str, note: str = "", related_order_id: str = "") -> dict
     if res.matched_count == 0:
         raise TicketNotFound(ticket_id)
     return get_ticket(ticket_id)
+
+
+# ---------------------------------------------------------------------------
+# Reply drafts. Drafts live in ticket["reply_drafts"] as
+# {id, text, status, created_at}. Statuses: pending | rejected | sent, plus a
+# transient internal "sending" state: approve claims a pending draft by
+# flipping it to "sending" with a conditional update, so concurrent approvals
+# cannot both send. It becomes "sent" on success or reverts to "pending" on
+# failure. ("approved" is never persisted; approval is pending -> sending -> sent.)
+# ---------------------------------------------------------------------------
+
+
+class DraftNotFound(Exception):
+    """Raised when the draft id does not exist on the ticket."""
+
+
+class DraftConflict(Exception):
+    """Raised when the draft is not in the required (pending) state."""
+
+
+def add_reply(ticket_id: str, text: str) -> dict:
+    """Record a reply that was actually sent (history entry, kind 'reply')."""
+    now = datetime.now(UTC)
+    res = db.tickets_col().update_one(
+        {"_id": _oid(ticket_id)},
+        {
+            "$set": {"updated_at": now},
+            "$push": {"history": {"at": now, "kind": "reply", "text": text, "status": None}},
+        },
+    )
+    if res.matched_count == 0:
+        raise TicketNotFound(ticket_id)
+    return get_ticket(ticket_id)
+
+
+def create_draft(ticket_id: str, text: str) -> dict:
+    now = datetime.now(UTC)
+    draft = {"id": uuid.uuid4().hex, "text": text, "status": "pending", "created_at": now}
+    res = db.tickets_col().update_one(
+        {"_id": _oid(ticket_id)},
+        {"$push": {"reply_drafts": draft}, "$set": {"updated_at": now}},
+    )
+    if res.matched_count == 0:
+        raise TicketNotFound(ticket_id)
+    return draft
+
+
+def _find_draft(ticket_id: str, draft_id: str) -> dict:
+    for d in get_ticket(ticket_id).get("reply_drafts") or []:
+        if d.get("id") == draft_id:
+            return d
+    raise DraftNotFound(draft_id)
+
+
+def _transition(ticket_id: str, draft_id: str, from_status: str, to_status: str, text: str | None = None) -> bool:
+    fields = {"reply_drafts.$.status": to_status, "updated_at": datetime.now(UTC)}
+    if text is not None:
+        fields["reply_drafts.$.text"] = text
+    res = db.tickets_col().update_one(
+        {"_id": _oid(ticket_id), "reply_drafts": {"$elemMatch": {"id": draft_id, "status": from_status}}},
+        {"$set": fields},
+    )
+    return res.matched_count == 1
+
+
+def claim_draft(ticket_id: str, draft_id: str, text: str | None = None) -> dict:
+    """Atomically move a pending draft to 'sending' (optionally replacing its text).
+
+    Returns the claimed draft. Raises TicketNotFound / DraftNotFound / DraftConflict.
+    """
+    if not _transition(ticket_id, draft_id, "pending", "sending", text):
+        _find_draft(ticket_id, draft_id)  # raises 404-type errors for unknown ticket/draft
+        raise DraftConflict(draft_id)
+    return _find_draft(ticket_id, draft_id)
+
+
+def release_draft(ticket_id: str, draft_id: str) -> None:
+    """Send failed: put a claimed draft back to pending."""
+    _transition(ticket_id, draft_id, "sending", "pending")
+
+
+def finish_draft(ticket_id: str, draft_id: str) -> None:
+    """Send succeeded: mark the claimed draft sent and record the reply."""
+    _transition(ticket_id, draft_id, "sending", "sent")
+    add_reply(ticket_id, _find_draft(ticket_id, draft_id)["text"])
+
+
+def reject_draft(ticket_id: str, draft_id: str) -> None:
+    if not _transition(ticket_id, draft_id, "pending", "rejected"):
+        _find_draft(ticket_id, draft_id)
+        raise DraftConflict(draft_id)
+    now = datetime.now(UTC)
+    db.tickets_col().update_one(
+        {"_id": _oid(ticket_id)},
+        {"$push": {"history": {"at": now, "kind": "draft_rejected", "text": _find_draft(ticket_id, draft_id)["text"], "status": None}}},
+    )

@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal
+
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 
 from app import db, tickets as store
 from app.models.ticket import TicketStatus
+from app.routers.orders import _dispatch_to_discord
+from app.ticket_dispatch import clean_client_text
+from app.whatsapp import WhatsAppSendError, send_text
+
+log = logging.getLogger(__name__)
+
+REPLY_WINDOW = timedelta(hours=24)
+ECHO_LIMIT = 1900
+ReplyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
 router = APIRouter(tags=["tickets"])
 
@@ -24,7 +37,7 @@ class TicketPatch(BaseModel):
 
 class ChannelBody(BaseModel):
     external_id: str
-    kind: str
+    kind: Literal["group", "dm"]
     project_id: str
     discord_channel_id: str
 
@@ -36,7 +49,7 @@ def list_tickets(project_id: str | None = None, status: str | None = None) -> li
         query["project_id"] = project_id
     if status:
         query["status"] = status
-    return [_serialize(d) for d in db.tickets_col().find(query)]
+    return [_serialize(d) for d in db.tickets_col().find(query).sort("updated_at", -1)]
 
 
 @router.get("/tickets/{ticket_id}")
@@ -71,3 +84,114 @@ def put_channel(body: ChannelBody) -> dict:
     return _serialize(
         store.upsert_channel(body.external_id, body.kind, body.project_id, body.discord_channel_id)
     )
+
+
+class ReplyBody(BaseModel):
+    text: ReplyText
+
+
+class ApproveBody(BaseModel):
+    text: ReplyText | None = None
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Ticket or draft not found")
+
+
+async def _echo(ticket: dict, content: str) -> None:
+    """Best-effort plain-text echo to the mapped Discord thread; never raises."""
+    try:
+        channel = store.resolve_channel(ticket["source_id"])
+        if channel is None:
+            log.warning("No channel mapping for ticket %s; skipping echo", ticket["_id"])
+            return
+        status, detail = await _dispatch_to_discord(channel["discord_channel_id"], content[:ECHO_LIMIT])
+        if status != "dispatched":
+            log.warning("Ticket %s echo %s: %s", ticket["_id"], status, detail)
+    except Exception:
+        log.exception("Ticket %s echo failed", ticket["_id"])
+
+
+def _sent_echo(ticket: dict, text: str) -> str:
+    dest = clean_client_text(ticket["source_id"], 128)
+    return f"📤 Sent to {dest} (ticket {ticket['_id']}): {clean_client_text(text)}"
+
+
+def _send_failed(exc: WhatsAppSendError) -> HTTPException:
+    log.warning("WhatsApp send failed (status %s)", exc.status)
+    return HTTPException(status_code=502, detail=f"WhatsApp send failed (status {exc.status})")
+
+
+@router.post("/tickets/{ticket_id}/reply")
+async def reply_to_ticket(ticket_id: str, body: ReplyBody) -> dict:
+    try:
+        ticket = store.get_ticket(ticket_id)
+    except store.TicketNotFound:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    text = body.text
+    if ticket.get("source_type") == "group":
+        draft = store.create_draft(ticket_id, text)
+        content = (
+            f"📝 Draft reply for ticket {ticket['_id']} (draft {draft['id']}): "
+            f"{clean_client_text(text)}\nReply here to approve, edit or reject."
+        )
+        await _echo(ticket, _cap_keep_tail(content))
+        return {"status": "pending", "draft_id": draft["id"]}
+
+    last = store._aware(ticket["last_inbound_at"])
+    if datetime.now(UTC) - last > REPLY_WINDOW:
+        raise HTTPException(
+            status_code=409,
+            detail="24-hour reply window has closed; the client has not messaged in the last 24 hours",
+        )
+    try:
+        await send_text(to=ticket["source_id"], text=text, is_group=False)
+    except WhatsAppSendError as exc:
+        raise _send_failed(exc)
+    store.add_reply(ticket_id, text)
+    await _echo(ticket, _sent_echo(ticket, text))
+    return {"status": "sent"}
+
+
+def _cap_keep_tail(content: str) -> str:
+    """Cap at ECHO_LIMIT but keep the approval instruction line intact."""
+    if len(content) <= ECHO_LIMIT:
+        return content
+    tail = "\nReply here to approve, edit or reject."
+    return content[: ECHO_LIMIT - len(tail) - 3] + "..." + tail
+
+
+@router.post("/tickets/{ticket_id}/drafts/{draft_id}/approve")
+async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None = None) -> dict:
+    edited = body.text if body else None
+    try:
+        ticket = store.get_ticket(ticket_id)
+        draft = store.claim_draft(ticket_id, draft_id, edited)
+    except (store.TicketNotFound, store.DraftNotFound):
+        raise _not_found()
+    except store.DraftConflict:
+        raise HTTPException(status_code=409, detail="Draft is not pending")
+    text = draft["text"]
+    is_group = ticket.get("source_type") == "group"
+    try:
+        await send_text(to=ticket["source_id"], text=text, is_group=is_group)
+    except WhatsAppSendError as exc:
+        store.release_draft(ticket_id, draft_id)
+        raise _send_failed(exc)
+    except BaseException:
+        store.release_draft(ticket_id, draft_id)
+        raise
+    store.finish_draft(ticket_id, draft_id)
+    await _echo(ticket, _sent_echo(ticket, text))
+    return {"status": "sent"}
+
+
+@router.post("/tickets/{ticket_id}/drafts/{draft_id}/reject")
+def reject_draft(ticket_id: str, draft_id: str) -> dict:
+    try:
+        store.reject_draft(ticket_id, draft_id)
+    except (store.TicketNotFound, store.DraftNotFound):
+        raise _not_found()
+    except store.DraftConflict:
+        raise HTTPException(status_code=409, detail="Draft is not pending")
+    return {"status": "rejected"}

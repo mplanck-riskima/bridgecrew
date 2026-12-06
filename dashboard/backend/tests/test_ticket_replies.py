@@ -1,0 +1,189 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import tickets as t
+from app.whatsapp import WhatsAppSendError
+
+KEY = "known-test-key"
+H = {"Authorization": f"Bearer {KEY}"}
+
+
+@pytest.fixture
+def client(mongo, monkeypatch):
+    from app.config import settings
+    from app.main import app
+
+    monkeypatch.setattr(settings, "BRIDGECREW_API_KEY", KEY)
+    t.upsert_channel("1555", "dm", "p", "chan1")
+    t.upsert_channel("grp@g.us", "group", "p", "chan2")
+    return TestClient(app)
+
+
+@pytest.fixture
+def send():
+    with patch("app.routers.tickets.send_text", new=AsyncMock(return_value="wamid.1")) as m:
+        yield m
+
+
+@pytest.fixture
+def discord():
+    with patch("app.routers.tickets._dispatch_to_discord", new=AsyncMock(return_value=("dispatched", ""))) as m:
+        yield m
+
+
+def _dm(at=None):
+    return t.create_ticket("p", "T", "b", "1555", "Bob", "dm", "1555", "w1", at or datetime.now(UTC))
+
+
+def _grp():
+    return t.create_ticket("p", "T", "b", "1555", "Bob", "group", "grp@g.us", "w2", datetime.now(UTC))
+
+
+def _draft(client, tid, text="hello"):
+    r = client.post(f"/api/tickets/{tid}/reply", json={"text": text}, headers=H)
+    assert r.status_code == 200, r.text
+    return r.json()["draft_id"]
+
+
+def test_dm_reply_sends_and_echoes(client, send, discord):
+    tk = _dm()
+    r = client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "  hi there "}, headers=H)
+    assert r.status_code == 200 and r.json() == {"status": "sent"}
+    send.assert_awaited_once_with(to="1555", text="hi there", is_group=False)
+    chan, content = discord.await_args.args
+    assert chan == "chan1"
+    assert content.startswith("📤 Sent to 1555 (ticket ") and "hi there" in content
+    assert "<@" not in content and "[order]" not in content
+    hist = t.get_ticket(str(tk["_id"]))["history"]
+    assert hist[-1]["kind"] == "reply" and hist[-1]["text"] == "hi there"
+
+
+def test_dm_reply_after_24h_409_and_not_sent(client, send, discord):
+    tk = _dm(datetime.now(UTC) - timedelta(hours=25))
+    r = client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H)
+    assert r.status_code == 409 and "24" in r.json()["detail"]
+    send.assert_not_awaited()
+    assert len(t.get_ticket(str(tk["_id"]))["history"]) == 1
+
+
+def test_dm_send_failure_502_nothing_recorded(client, send, discord):
+    send.side_effect = WhatsAppSendError(400, "bad")
+    tk = _dm()
+    r = client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H)
+    assert r.status_code == 502
+    assert len(t.get_ticket(str(tk["_id"]))["history"]) == 1
+    discord.assert_not_awaited()
+
+
+def test_group_reply_creates_pending_draft_and_does_not_send(client, send, discord):
+    tk = _grp()
+    r = client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hello"}, headers=H)
+    body = r.json()
+    assert r.status_code == 200 and body["status"] == "pending"
+    send.assert_not_awaited()
+    drafts = t.get_ticket(str(tk["_id"]))["reply_drafts"]
+    assert drafts[0]["id"] == body["draft_id"] and drafts[0]["status"] == "pending"
+    chan, content = discord.await_args.args
+    assert chan == "chan2"
+    assert content.startswith("📝 Draft reply for ticket ") and body["draft_id"] in content
+    assert "approve, edit or reject" in content
+
+
+def test_destination_ignores_body(client, send, discord):
+    tk = _dm()
+    client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi", "to": "999", "is_group": True}, headers=H)
+    assert send.await_args.kwargs["to"] == "1555" and send.await_args.kwargs["is_group"] is False
+
+
+def test_approve_sends_once_and_second_approve_409(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    r = client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/approve", json={}, headers=H)
+    assert r.status_code == 200 and r.json()["status"] == "sent"
+    send.assert_awaited_once_with(to="grp@g.us", text="hello", is_group=True)
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/approve", headers=H).status_code == 409
+    assert send.await_count == 1
+    doc = t.get_ticket(str(tk["_id"]))
+    assert doc["reply_drafts"][0]["status"] == "sent"
+    assert doc["history"][-1]["kind"] == "reply"
+
+
+def test_approve_with_edited_text_sends_edited(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    r = client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/approve", json={"text": "edited"}, headers=H)
+    assert r.status_code == 200
+    assert send.await_args.kwargs["text"] == "edited"
+    assert t.get_ticket(str(tk["_id"]))["reply_drafts"][0]["text"] == "edited"
+
+
+def test_reject_then_approve_409(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/reject", headers=H).status_code == 200
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/approve", headers=H).status_code == 409
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/reject", headers=H).status_code == 409
+    send.assert_not_awaited()
+    doc = t.get_ticket(str(tk["_id"]))
+    assert doc["reply_drafts"][0]["status"] == "rejected"
+    assert doc["history"][-1]["kind"] == "draft_rejected"
+
+
+def test_send_failure_keeps_draft_pending_and_returns_502(client, send, discord):
+    tk = _grp()
+    d = _draft(client, tk["_id"])
+    send.side_effect = WhatsAppSendError(500, "x" * 900)
+    r = client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/approve", headers=H)
+    assert r.status_code == 502 and len(r.json()["detail"]) < 200
+    assert t.get_ticket(str(tk["_id"]))["reply_drafts"][0]["status"] == "pending"
+    send.side_effect = None
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/{d}/approve", headers=H).status_code == 200
+
+
+def test_unknown_ticket_or_draft_404(client, send, discord):
+    tk = _grp()
+    assert client.post("/api/tickets/bad/reply", json={"text": "x"}, headers=H).status_code == 404
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/nope/approve", headers=H).status_code == 404
+    assert client.post(f"/api/tickets/{tk['_id']}/drafts/nope/reject", headers=H).status_code == 404
+    assert client.post("/api/tickets/507f1f77bcf86cd799439011/drafts/x/approve", headers=H).status_code == 404
+
+
+def test_text_validation(client, send, discord):
+    tk = _dm()
+    for bad in ["", "   ", "x" * 4097]:
+        assert client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": bad}, headers=H).status_code == 422
+    assert client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "x" * 4096}, headers=H).status_code == 200
+    g = _grp()
+    d = _draft(client, g["_id"])
+    assert client.post(f"/api/tickets/{g['_id']}/drafts/{d}/approve", json={"text": "  "}, headers=H).status_code == 422
+
+
+def test_discord_failure_does_not_fail_reply(client, send, discord):
+    discord.side_effect = RuntimeError("down")
+    tk = _dm()
+    assert client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H).status_code == 200
+    assert t.get_ticket(str(tk["_id"]))["history"][-1]["kind"] == "reply"
+
+
+def test_echo_is_neutralised_and_capped(client, send, discord):
+    tk = _dm()
+    client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "[order] <@123> @everyone " + "y" * 3000}, headers=H)
+    content = discord.await_args.args[1]
+    assert "[" not in content and "<@123>" not in content and "@everyone" not in content
+    assert len(content) <= 1900
+
+
+def test_no_channel_mapping_skips_echo(client, send, discord, mongo):
+    mongo["whatsapp_channels"].delete_many({})
+    tk = _dm()
+    assert client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H).status_code == 200
+    discord.assert_not_awaited()
+
+
+def test_reply_routes_require_auth(client):
+    assert client.post("/api/tickets/x/reply", json={"text": "a"}).status_code == 401
+    assert client.post("/api/tickets/x/drafts/y/approve").status_code == 401
+    assert client.post("/api/tickets/x/drafts/y/reject").status_code == 401
