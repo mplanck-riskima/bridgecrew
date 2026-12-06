@@ -107,6 +107,7 @@ export interface Project {
   status: string;
   prompt_template_id: string | null;
   default_feature_name: string | null;
+  discord_channel_id?: string;
   created_at: string;
   updated_at: string;
   features?: Feature[];
