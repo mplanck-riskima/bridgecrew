@@ -25,6 +25,7 @@ from core.worktree import (
     repair_hint,
 )
 from discord_cogs import captains_only
+from discord_cogs._resolve import resolve_project
 from discord_cogs.features import _list_feature_dicts, feature_autocomplete_choices
 from models.agent import Agent
 
@@ -52,16 +53,7 @@ class AgentCog(commands.Cog):
 
     def _resolve_project(self, channel):
         """(project, project_dir) for a project thread or one of its agent threads, else (None, None)."""
-        if not isinstance(channel, discord.Thread):
-            return None, None
-        pm = self.bot.project_manager
-        agent = pm.get_agent_by_thread(channel.id)
-        if agent is not None and agent.status != "active":
-            return None, None
-        project = pm.get_project_by_thread(channel.id)
-        if project is None:
-            return None, None
-        return project, pm.get_project_dir(project)
+        return resolve_project(self.bot.project_manager, channel)
 
     async def _project_thread(self, project, fallback):
         """The project's own thread (links go there even when spawned from an agent thread)."""

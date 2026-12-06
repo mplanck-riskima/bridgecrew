@@ -355,3 +355,34 @@ def report_cost(
             log.warning("report_cost: HTTP %s", resp.status_code)
     except Exception as exc:
         log.warning("report_cost failed: %s", exc)
+
+
+def create_ticket(
+    project_id: str,
+    title: str,
+    description: str,
+    discord_channel_id: str,
+    reporter_name: str,
+) -> dict | None:
+    """Create a backlog ticket in the dashboard. Returns the ticket JSON or None."""
+    if not _enabled():
+        return None
+    try:
+        resp = httpx.post(
+            f"{_API_URL}/api/tickets",
+            headers=_headers(),
+            json={
+                "project_id": project_id,
+                "title": title,
+                "description": description,
+                "discord_channel_id": discord_channel_id,
+                "reporter_name": reporter_name,
+            },
+            timeout=10,
+        )
+        if resp.status_code in (200, 201):
+            return resp.json()
+        log.warning("create_ticket: HTTP %s", resp.status_code)
+    except Exception as exc:
+        log.warning("create_ticket failed: %s", exc)
+    return None

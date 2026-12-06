@@ -1,0 +1,142 @@
+"""/create-ticket command and bridgecrew_client.create_ticket."""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+from core import bridgecrew_client
+from core.agents import save_agent
+from core.state import update_project_state
+from discord_cogs.tickets import TicketCog
+from models.agent import Agent
+
+AGENT_TID = 7001
+
+
+def _inter(tid=999):
+    inter = MagicMock()
+    ch = MagicMock(spec=discord.Thread)
+    ch.id = tid
+    inter.channel = ch
+    inter.user = SimpleNamespace(display_name="Max")
+    inter.response = AsyncMock()
+    inter.followup = MagicMock()
+    inter.followup.send = AsyncMock()
+    return inter
+
+
+@pytest.fixture
+def env(fake_bot, monkeypatch):
+    bot, project, tmp_path = fake_bot
+    project_dir = tmp_path / project.name
+    update_project_state(project_dir, lambda s: s.update({"bridgecrew_project_id": "p-1"}))
+    calls = []
+
+    def fake_create(*args):
+        calls.append(args)
+        return {"id": "abcdef1234567890"}
+    monkeypatch.setattr(bridgecrew_client, "create_ticket", fake_create)
+    return SimpleNamespace(bot=bot, project=project, project_dir=project_dir, calls=calls,
+                           cog=TicketCog(bot), tmp_path=tmp_path)
+
+
+def _sent(inter):
+    return [(c.args[0], c.kwargs.get("ephemeral")) for c in inter.followup.send.call_args_list]
+
+
+async def test_create_ticket_in_project_thread_calls_client_with_project_thread_id(env):
+    inter = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter, "  Fix it ", "details")
+    assert env.calls == [("p-1", "Fix it", "details", "999", "Max")]
+    inter.response.defer.assert_awaited_once()
+    text, eph = _sent(inter)[0]
+    assert "`abcdef12`" in text and "Fix it (backlog)" in text and not eph
+
+
+async def test_create_ticket_from_agent_thread_uses_project_thread(env):
+    cwd = env.tmp_path / "wt"
+    cwd.mkdir()
+    agent = Agent(thread_id=AGENT_TID, project=env.project.name, name="a", feature_name="f",
+                  cwd=str(cwd), worktree=str(cwd), branch="agent/a", session_id="s")
+    save_agent(env.project_dir, agent)
+    env.bot.project_manager.register_agent(agent)
+    inter = _inter(AGENT_TID)
+    await env.cog.create_ticket.callback(env.cog, inter, "T")
+    assert env.calls[0][3] == "999"
+
+
+async def test_refuses_outside_project_thread(env):
+    inter = _inter(5555)
+    await env.cog.create_ticket.callback(env.cog, inter, "T")
+    assert env.calls == []
+    text, eph = _sent(inter)[0]
+    assert "inside a project thread" in text and eph
+
+
+async def test_refuses_when_project_not_linked_to_dashboard(env):
+    update_project_state(env.project_dir, lambda s: s.pop("bridgecrew_project_id", None))
+    inter = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter, "T")
+    assert env.calls == []
+    text, eph = _sent(inter)[0]
+    assert "isn't linked" in text and eph
+
+
+async def test_reports_error_when_dashboard_returns_none(env, monkeypatch):
+    monkeypatch.setattr(bridgecrew_client, "create_ticket", lambda *a: None)
+    inter = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter, "T")
+    text, eph = _sent(inter)[0]
+    assert "Nothing was saved" in text and eph
+
+
+@pytest.mark.parametrize("title", ["", "   ", "x" * 121])
+async def test_title_validation(env, title):
+    inter = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter, title)
+    assert env.calls == []
+    assert inter.response.send_message.await_args.kwargs["ephemeral"] is True
+
+
+async def test_description_truncated_or_refused_over_4000(env):
+    inter = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter, "T", "d" * 4001)
+    assert env.calls == []
+    assert inter.response.send_message.await_args.kwargs["ephemeral"] is True
+    inter2 = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter2, "T", "d" * 4000)
+    assert len(env.calls) == 1
+
+
+def test_captains_only_gate_present(env):
+    assert env.cog.create_ticket.name == "create-ticket"
+    assert len(env.cog.create_ticket.checks) == 1
+
+
+def test_client_create_ticket_posts_expected_body_and_handles_failure(monkeypatch):
+    monkeypatch.setattr(bridgecrew_client, "_API_URL", "http://x")
+    monkeypatch.setattr(bridgecrew_client, "_API_KEY", "k")
+    seen = {}
+
+    def ok(url, headers, json, timeout):
+        seen.update(url=url, headers=headers, json=json, timeout=timeout)
+        return SimpleNamespace(status_code=201, json=lambda: {"id": "t1"})
+    monkeypatch.setattr(bridgecrew_client.httpx, "post", ok)
+    assert bridgecrew_client.create_ticket("p", "T", "D", "9", "Max") == {"id": "t1"}
+    assert seen["url"] == "http://x/api/tickets" and seen["timeout"] == 10
+    assert seen["headers"]["Authorization"] == "Bearer k"
+    assert seen["json"] == {"project_id": "p", "title": "T", "description": "D",
+                            "discord_channel_id": "9", "reporter_name": "Max"}
+
+    monkeypatch.setattr(bridgecrew_client.httpx, "post",
+                        lambda *a, **k: SimpleNamespace(status_code=422, json=lambda: {}))
+    assert bridgecrew_client.create_ticket("p", "T", "D", "9", "Max") is None
+
+    def boom(*a, **k):
+        raise RuntimeError("down")
+    monkeypatch.setattr(bridgecrew_client.httpx, "post", boom)
+    assert bridgecrew_client.create_ticket("p", "T", "D", "9", "Max") is None
+
+    monkeypatch.setattr(bridgecrew_client, "_API_KEY", "")
+    assert bridgecrew_client.create_ticket("p", "T", "D", "9", "Max") is None
