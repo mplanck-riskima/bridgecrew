@@ -60,7 +60,7 @@ def create_order(
     after running and are kept as history.
 
     Call list_projects() and list_personas() first to look up IDs.
-    cron_expr must be a 5-field cron expression (minute hour day month weekday).
+    when using cron_expr it must be a 5-field cron expression (minute hour day month weekday).
     If discord_channel_id is omitted, the order fires on the bot's default channel.
     feature_name targets a specific feature session for this order.
     """
@@ -191,7 +191,15 @@ def work_ticket(ticket_id: str, run_at: str = "", force: bool = False, discord_c
         body["force"] = True
     if discord_channel_id:
         body["discord_channel_id"] = discord_channel_id
-    return _api_with_body("post", f"/api/tickets/{ticket_id}/work", sends=False, json=body)
+    try:
+        return _api_with_body("post", f"/api/tickets/{ticket_id}/work", sends=False, timeout=30, json=body)
+    except httpx.RequestError:
+        return {
+            "ok": False,
+            "outcome_unknown": True,
+            "detail": "request timed out or failed; the order may already have been created — "
+                      "call get_ticket(ticket_id) and check related_order_id/status before retrying; do NOT use force",
+        }
 
 
 @mcp.tool()

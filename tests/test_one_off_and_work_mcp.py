@@ -47,14 +47,14 @@ def test_create_ticket_body():
 def test_work_ticket_omits_empties():
     with patch.object(m, "_api", return_value={"order_id": "o"}) as a:
         r = m.work_ticket("t1")
-    a.assert_called_once_with("post", "/api/tickets/t1/work", json={})
+    a.assert_called_once_with("post", "/api/tickets/t1/work", timeout=30, json={})
     assert r["ok"] is True
 
 
 def test_work_ticket_full_body():
     with patch.object(m, "_api", return_value={"order_id": "o"}) as a:
         m.work_ticket("t1", run_at="2026-12-10T09:00", force=True, discord_channel_id="c")
-    a.assert_called_once_with("post", "/api/tickets/t1/work", json={
+    a.assert_called_once_with("post", "/api/tickets/t1/work", timeout=30, json={
         "run_at": "2026-12-10T09:00", "force": True, "discord_channel_id": "c",
     })
 
@@ -69,3 +69,11 @@ def test_work_ticket_errors_returned_not_raised():
 def test_work_ticket_docstring():
     doc = m.work_ticket.__doc__
     assert "Pacific" in doc and "force" in doc and "in_progress" in doc
+
+
+def test_work_ticket_timeout_30_and_unknown_outcome():
+    with patch.object(m, "_api", side_effect=httpx.ReadTimeout("slow")) as a:
+        r = m.work_ticket("t1")
+    assert a.call_args.kwargs["timeout"] == 30
+    assert r["ok"] is False and r["outcome_unknown"] is True
+    assert "do NOT use force" in r["detail"] and "get_ticket" in r["detail"]
