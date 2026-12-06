@@ -60,7 +60,7 @@ The project includes a monitoring dashboard at `dashboard/` with a React fronten
 - Features: CRUD with status/project filtering
 - Costs: ingestion + breakdown/timeline analytics
 - Prompts: template CRUD (personas)
-- Orders: cron-based task management with Discord dispatch (renamed from Schedules)
+- Orders: cron-based or one-time task management with Discord dispatch (renamed from Schedules)
 - Activity: ingestion + project activity feed
 
 ## Features
@@ -85,3 +85,5 @@ The project includes a monitoring dashboard at `dashboard/` with a React fronten
 - **resume-feature-improvements**: Replaces the `/resume-feature` dropdown with a fuzzy-search autocomplete parameter that sorts active/suspended features first and filters by prefix, substring, and difflib score. See `features/resume-feature-improvements.md`.
 - **multi-agent-projects**: `/spawn-agent` and `/close-agent` run several concurrent agents per project, each in its own sibling Discord thread with its own feature, session, queue, model, and costs, optionally in a dedicated git worktree (`agent/<name>` branch, never merged by the bot). See `features/multi-agent-projects.md`.
 - **whatsapp-connection**: WhatsApp Cloud API support tickets — DMs and groups become tickets in the dashboard, are dispatched to the mapped project's Discord thread, and agents triage and reply through bridgecrew MCP tools (group replies need owner approval). See `features/whatsapp-connection.md`.
+- **discord-tickets**: `/create-ticket` files backlog tickets (never auto-dispatched) from a project thread, `work_ticket` turns a ticket into a one-off order run in the project thread, and orders gain one-time `run_at` scheduling (API, scheduler, Orders page, MCP). See `features/discord-tickets.md`.
+- **dashboard-tickets**: A dashboard Tickets page and per-project Tickets tab to see tickets grouped by project, change status, add notes, work a ticket now or at a Pacific time, and file new ones (no client replies from the dashboard). See `features/dashboard-tickets.md`.

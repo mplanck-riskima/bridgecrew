@@ -43,10 +43,12 @@ export interface Order {
   prompt_template_id: string;
   discord_channel_id: string | null;
   cron_expr: string;
+  run_at?: string | null;
+  completed_at?: string | null;
   enabled: boolean;
   feature_name?: string;
   last_run: string | null;
-  last_status: "dispatched" | "failed" | "skipped" | "unknown";
+  last_status: "dispatched" | "failed" | "skipped" | "unknown" | "missed" | "superseded";
 }
 
 export interface ProjectMaintainer {
@@ -62,6 +64,36 @@ export interface ProjectMaintainer {
   last_run: string | null;
   last_status: "dispatched" | "failed" | "skipped" | "unknown";
   created_at: string;
+}
+
+export type TicketStatus =
+  | "backlog"
+  | "new"
+  | "triaged"
+  | "in_progress"
+  | "waiting_owner"
+  | "resolved"
+  | "closed";
+
+export interface Ticket {
+  id: string;
+  project_id: string;
+  title: string;
+  body: string;
+  status: TicketStatus;
+  reporter: { name: string; phone: string };
+  source_type: "group" | "dm" | "discord";
+  created_by?: string;
+  related_order_id?: string | null;
+  history: { at: string; kind: string; text: string; status?: TicketStatus | null }[];
+  reply_drafts: {
+    id: string;
+    text: string;
+    status: "pending" | "approved" | "rejected" | "sending" | "send_unknown" | "sent";
+    created_at: string;
+  }[];
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Project {

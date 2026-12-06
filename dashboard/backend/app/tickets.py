@@ -52,6 +52,7 @@ def find_open_ticket(project_id: str, source_id: str, reporter_phone: str, now: 
             "source_id": source_id,
             "reporter.phone": reporter_phone,
             "status": {"$nin": _DONE},
+            "source_type": {"$ne": "discord"},
         }
     )
     best = None
@@ -93,6 +94,37 @@ def create_ticket(
     return doc
 
 
+def create_discord_ticket(
+    project_id: str,
+    title: str,
+    description: str,
+    discord_channel_id: str,
+    reporter_name: str,
+) -> dict:
+    """Create a backlog ticket from Discord; never dispatched (no WhatsApp contact)."""
+    now = datetime.now(UTC)
+    doc = {
+        "project_id": project_id,
+        "title": title,
+        "body": description or title,
+        "status": TicketStatus.BACKLOG.value,
+        "reporter": {"name": reporter_name, "phone": ""},
+        "source_type": "discord",
+        "source_id": discord_channel_id or "",
+        "discord_channel_id": discord_channel_id or "",
+        "created_by": reporter_name,
+        "whatsapp_message_ids": [],
+        "related_order_id": None,
+        "reply_drafts": [],
+        "history": [{"at": now, "kind": "created", "text": title, "status": None}],
+        "last_inbound_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.tickets_col().insert_one(doc).inserted_id
+    return doc
+
+
 def get_ticket(ticket_id: str) -> dict:
     doc = db.tickets_col().find_one({"_id": _oid(ticket_id)})
     if doc is None:
@@ -124,7 +156,8 @@ def mark_dispatched(ticket_id: str, watermark: datetime) -> None:
 def tickets_needing_dispatch() -> list[dict]:
     """Open tickets never dispatched, or with an inbound message newer than the last dispatch."""
     out = []
-    for doc in db.tickets_col().find({"status": {"$nin": _DONE}}):
+    query = {"status": {"$nin": _DONE + [TicketStatus.BACKLOG.value]}, "source_type": {"$ne": "discord"}}
+    for doc in db.tickets_col().find(query):
         last = doc.get("last_dispatched_at")
         if last is None or _aware(doc["last_inbound_at"]) > _aware(last):
             out.append(doc)
@@ -153,6 +186,132 @@ def set_status(
     if res.matched_count == 0:
         raise TicketNotFound(ticket_id)
     return get_ticket(ticket_id)
+
+
+# ---------------------------------------------------------------------------
+# On-demand work (POST /tickets/{id}/work)
+# ---------------------------------------------------------------------------
+
+
+class TicketBusy(Exception):
+    """Ticket is already in_progress with a linked order (and rework not allowed)."""
+
+
+class TicketDone(Exception):
+    """Ticket is resolved/closed; it cannot be worked."""
+
+
+def _project_channel(project_id: str) -> str:
+    if not project_id:
+        return ""
+    project = db.projects_col().find_one({"project_id": project_id}) or {}
+    return project.get("discord_channel_id") or ""
+
+
+def resolve_work_channel(ticket: dict, override: str = "") -> str | None:
+    """Discord channel to post a work order to; first non-empty wins.
+
+    Discord/dashboard tickets: override -> project's discord_channel_id (so a
+    recreated thread wins over a stale stored id) -> ticket.discord_channel_id.
+    WhatsApp tickets: override -> ticket.discord_channel_id -> mapping for
+    source_id -> project's discord_channel_id.
+    Both then: newest whatsapp_channels mapping for the project -> newest ticket
+    of the project with a discord_channel_id -> None.
+    """
+    if (override or "").strip():
+        return override.strip()
+    if ticket.get("source_type") == "discord":
+        channel = _project_channel(ticket.get("project_id")) or ticket.get("discord_channel_id")
+    else:
+        channel = ticket.get("discord_channel_id")
+        if not channel and ticket.get("source_id"):
+            channel = (resolve_channel(ticket["source_id"]) or {}).get("discord_channel_id")
+        channel = channel or _project_channel(ticket.get("project_id"))
+    if channel:
+        return channel
+    project_id = ticket.get("project_id")
+    if not project_id:
+        return None
+    has_channel = {"discord_channel_id": {"$nin": [None, ""]}}
+    for doc in db.whatsapp_channels_col().find({"project_id": project_id, **has_channel}).sort("_id", -1).limit(1):
+        return doc["discord_channel_id"]
+    for doc in db.tickets_col().find({"project_id": project_id, **has_channel}).sort("updated_at", -1).limit(1):
+        return doc["discord_channel_id"]
+    return None
+
+
+def claim_ticket_for_work(ticket_id: str, order_id: str, allow_rework: bool) -> dict:
+    """Atomically link a work order: status=in_progress, related_order_id, history 'work'.
+
+    Returns {"status", "related_order_id"} as they were BEFORE the update.
+    Raises TicketNotFound, TicketDone (resolved/closed, regardless of
+    allow_rework) or TicketBusy (in_progress with an order, unless allow_rework).
+    """
+    oid = _oid(ticket_id)
+    now = datetime.now(UTC)
+    query: dict = {"_id": oid, "status": {"$nin": _DONE}}
+    if not allow_rework:
+        query["$or"] = [
+            {"status": {"$ne": TicketStatus.IN_PROGRESS.value}},
+            {"related_order_id": {"$in": [None, ""]}},
+        ]
+    prev = db.tickets_col().find_one_and_update(
+        query,
+        {
+            "$set": {"status": TicketStatus.IN_PROGRESS.value, "related_order_id": order_id, "updated_at": now},
+            "$push": {
+                "history": {
+                    "at": now,
+                    "kind": "work",
+                    "text": f"Work order {order_id}",
+                    "status": TicketStatus.IN_PROGRESS.value,
+                    "order_id": order_id,
+                }
+            },
+        },
+    )
+    if prev is None:
+        current = get_ticket(ticket_id)  # raises TicketNotFound
+        if current.get("status") in _DONE:
+            raise TicketDone(ticket_id)
+        raise TicketBusy(ticket_id)
+    return {"status": prev.get("status"), "related_order_id": prev.get("related_order_id")}
+
+
+def link_work_order(ticket_id: str, order_id: str, allow_rework: bool) -> str:
+    """claim_ticket_for_work, returning only the previous status."""
+    return claim_ticket_for_work(ticket_id, order_id, allow_rework)["status"]
+
+
+def unlink_work_order(
+    ticket_id: str,
+    previous_status: str,
+    previous_order_id: str | None,
+    failed_order_id: str = "",
+    note: str = "",
+) -> None:
+    """Undo link_work_order after a failed dispatch: restore status/related_order_id exactly.
+
+    With failed_order_id, only restores while that order is still the linked one
+    AND the ticket is still in_progress (a concurrent forced rework or a status
+    change made meanwhile wins), removes its 'work' history entry; a
+    'work_failed' entry is always recorded.
+    """
+    oid = _oid(ticket_id)
+    now = datetime.now(UTC)
+    query: dict = {"_id": oid}
+    update: dict = {"$set": {"status": previous_status, "related_order_id": previous_order_id, "updated_at": now}}
+    if failed_order_id:
+        query["related_order_id"] = failed_order_id
+        query["status"] = TicketStatus.IN_PROGRESS.value
+        update["$pull"] = {"history": {"kind": "work", "order_id": failed_order_id}}
+    db.tickets_col().update_one(query, update)
+    if failed_order_id:
+        text = f"Work order {failed_order_id} failed to dispatch" + (f": {note}" if note else "")
+        db.tickets_col().update_one(
+            {"_id": oid},
+            {"$push": {"history": {"at": now, "kind": "work_failed", "text": text, "status": None}}},
+        )
 
 
 def add_note(ticket_id: str, note: str = "", related_order_id: str = "") -> dict:

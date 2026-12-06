@@ -25,7 +25,7 @@ Meta webhook -> `POST /api/whatsapp/webhook` (`app/routers/whatsapp.py`, `app/wh
 
 ## Ticket lifecycle & statuses
 
-`new | triaged | in_progress | waiting_owner | resolved | closed`. Agents move tickets with `update_ticket` (status, note, related order id).
+`backlog | new | triaged | in_progress | waiting_owner | resolved | closed`. `backlog` is used by Discord-created tickets (never auto-dispatched); see `features/discord-tickets.md`. Agents move tickets with `update_ticket` (status, note, related order id).
 
 ## Inbound message types
 

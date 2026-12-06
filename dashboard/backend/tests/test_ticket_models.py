@@ -16,6 +16,7 @@ def test_ticket_defaults_to_new_with_empty_history():
 
 def test_status_values():
     assert {s.value for s in TicketStatus} == {
+        "backlog",
         "new",
         "triaged",
         "in_progress",
@@ -23,4 +24,4 @@ def test_status_values():
         "resolved",
         "closed",
     }
-    assert len(list(TicketStatus)) == 6
+    assert len(list(TicketStatus)) == 7

@@ -14,6 +14,7 @@ def _now() -> datetime:
 
 
 class TicketStatus(StrEnum):
+    BACKLOG = "backlog"
     NEW = "new"
     TRIAGED = "triaged"
     IN_PROGRESS = "in_progress"
@@ -47,9 +48,11 @@ class Ticket(BaseModel):
     body: str
     status: TicketStatus = TicketStatus.NEW
     reporter: Reporter
-    source_type: Literal["group", "dm"]
+    source_type: Literal["group", "dm", "discord"]
     source_id: str
     whatsapp_message_ids: list[str] = Field(default_factory=list)
+    discord_channel_id: str = ""
+    created_by: str = ""
     related_order_id: str | None = None
     reply_drafts: list[ReplyDraft] = Field(default_factory=list)
     history: list[HistoryEntry] = Field(default_factory=list)

@@ -4,10 +4,11 @@ import MarkdownContent from "@/components/MarkdownContent";
 import StatusBadge from "@/components/StatusBadge";
 import { api } from "@/lib/api";
 import MaintainerTab from "@/components/MaintainerTab";
+import TicketList from "@/components/tickets/TicketList";
 import type { ActivityEntry, Feature, FeatureCostBreakdown, Project, ProjectMaintainer, PromptTemplate } from "@/lib/types";
 import { formatCurrency, formatDate } from "@/lib/utils";
 
-type Tab = "features" | "activity" | "maintainer";
+type Tab = "features" | "tickets" | "activity" | "maintainer";
 
 export default function ProjectDetail() {
   const { id } = useParams<{ id: string }>();
@@ -120,6 +121,7 @@ if (loading) return <div className="text-lcars-muted font-mono text-sm animate-p
 
   const tabs: { key: Tab; label: string }[] = [
     { key: "features", label: "FEATURES" },
+    { key: "tickets", label: "TICKETS" },
     { key: "activity", label: "RECENT ACTIVITY" },
     { key: "maintainer", label: "MAINTAINER" },
   ];
@@ -192,7 +194,7 @@ if (loading) return <div className="text-lcars-muted font-mono text-sm animate-p
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-0 border-b border-lcars-border">
+      <div className="flex flex-wrap gap-0 border-b border-lcars-border">
         {tabs.map((t) => (
           <button
             key={t.key}
@@ -283,6 +285,8 @@ if (loading) return <div className="text-lcars-muted font-mono text-sm animate-p
           })}
         </div>
       )}
+
+      {tab === "tickets" && <TicketList key={p.project_id} projectId={p.project_id} />}
 
       {tab === "activity" && (
         <div className="space-y-2">

@@ -6,6 +6,7 @@ const NAV_ITEMS = [
   { to: "/projects",  label: "MISSIONS",  sub: "Projects"   },
   { to: "/prompts",   label: "CREW",      sub: "Personas"   },
   { to: "/orders",    label: "ORDERS",    sub: "Orders"     },
+  { to: "/tickets",   label: "TICKETS",   sub: "Tickets"    },
   { to: "/costs",     label: "RESOURCES", sub: "Costs"      },
 ];
 
@@ -130,7 +131,7 @@ export default function Layout() {
             to={item.to}
             end={item.to === "/"}
             className={({ isActive }) =>
-              `flex flex-col items-center gap-0.5 px-2 py-1 ${
+              `flex flex-col items-center gap-0.5 px-1 py-1 ${
                 isActive ? "text-lcars-orange" : "text-lcars-muted"
               }`
             }
