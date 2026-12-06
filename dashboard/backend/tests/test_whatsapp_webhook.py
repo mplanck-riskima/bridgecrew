@@ -68,6 +68,14 @@ def _post(client, payload, sig=True):
     return client.post(URL, content=raw, headers=headers)
 
 
+def _backdate(mongo, wa_id, seconds=120):
+    from datetime import UTC, datetime, timedelta
+
+    mongo["whatsapp_messages"].update_one(
+        {"wa_message_id": wa_id}, {"$set": {"claimed_at": datetime.now(UTC) - timedelta(seconds=seconds)}}
+    )
+
+
 def _map(external_id="15551234", kind="dm"):
     tickets.upsert_channel(external_id, kind, "proj1", "chan1")
 
@@ -211,18 +219,23 @@ def test_closed_ticket_not_redispatched_new_ticket_created(client, mongo, dispat
     assert dispatch.call_args_list[1].args[0] != str(first["_id"])
 
 
-def test_handling_failure_returns_500_releases_dedupe_and_retry_creates_ticket(client, mongo, dispatch):
+def test_handling_failure_returns_500_leaves_unprocessed_and_retry_creates_ticket(client, mongo, dispatch):
     _map()
     payload = _payload([_msg()])
     with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=RuntimeError("mongo down")):
         r = _post(client, payload)
     assert r.status_code == 500
-    assert mongo["whatsapp_messages"].count_documents({}) == 0
+    row = mongo["whatsapp_messages"].find_one({"wa_message_id": "wamid.1"})
+    assert row["processed"] is False
     assert mongo["tickets"].count_documents({}) == 0
     dispatch.assert_not_called()
+    _backdate(mongo, "wamid.1")
     assert _post(client, payload).status_code == 200
     assert mongo["tickets"].count_documents({}) == 1
     assert dispatch.call_count == 1
+    assert mongo["whatsapp_messages"].find_one({"wa_message_id": "wamid.1"})["processed"] is True
+    assert _post(client, payload).status_code == 200
+    assert mongo["tickets"].count_documents({}) == 1
 
 
 def test_batch_partial_failure_500_then_retry_completes_without_duplicates(client, mongo, dispatch):
@@ -242,6 +255,7 @@ def test_batch_partial_failure_500_then_retry_completes_without_duplicates(clien
     with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=flaky):
         assert _post(client, payload).status_code == 500
     assert mongo["tickets"].count_documents({}) == 1
+    _backdate(mongo, "wamid.B")
     assert _post(client, payload).status_code == 200
     assert mongo["tickets"].count_documents({}) == 2
     assert mongo["tickets"].count_documents({"title": "alpha"}) == 1
@@ -258,3 +272,32 @@ def test_notice_failure_does_not_cause_500(client, mongo, dispatch):
     with patch("app.routers.whatsapp._dispatch_to_discord", new=AsyncMock(side_effect=RuntimeError("discord"))):
         assert _post(client, _payload([_msg()])).status_code == 200
     assert mongo["whatsapp_messages"].count_documents({}) == 1
+
+
+def test_duplicate_within_ttl_of_inflight_claim_is_skipped(client, mongo, dispatch):
+    _map()
+    payload = _payload([_msg()])
+    with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=RuntimeError("down")):
+        assert _post(client, payload).status_code == 500
+    # fresh unprocessed claim: another delivery is considered in flight
+    assert _post(client, payload).status_code == 200
+    assert mongo["tickets"].count_documents({}) == 0
+    assert mongo["whatsapp_messages"].find_one()["processed"] is False
+
+
+def test_processed_row_is_always_skipped_even_when_old(client, mongo, dispatch):
+    _map()
+    payload = _payload([_msg()])
+    _post(client, payload)
+    _backdate(mongo, "wamid.1", seconds=3600)
+    assert _post(client, payload).status_code == 200
+    assert mongo["tickets"].count_documents({}) == 1
+    assert dispatch.call_count == 1
+
+
+def test_failure_when_mongo_delete_would_fail_is_moot_no_delete_used(client, mongo, dispatch):
+    _map()
+    payload = _payload([_msg()])
+    with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=RuntimeError("down")):
+        assert _post(client, payload).status_code == 500
+    assert mongo["whatsapp_messages"].count_documents({"wa_message_id": "wamid.1"}) == 1

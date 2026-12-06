@@ -6,7 +6,7 @@ import hmac
 import json
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -20,6 +20,8 @@ from app.whatsapp import verify_signature
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+
+CLAIM_TTL = timedelta(seconds=60)
 
 
 @dataclass
@@ -104,9 +106,21 @@ async def _notify_unmapped(msg: InboundMessage) -> None:
         log.exception("Failed to post unmapped-sender notice")
 
 
-async def _handle(msg: InboundMessage) -> None:
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _claim(msg: InboundMessage) -> bool:
+    """Atomically claim a message for processing; False if it must be skipped.
+
+    Skip when already processed, or when another delivery claimed it within
+    CLAIM_TTL (in flight). A stale unprocessed claim (earlier attempt failed)
+    is re-claimed and reprocessed.
+    """
+    col = db.whatsapp_messages_col()
+    now = datetime.now(UTC)
     try:
-        db.whatsapp_messages_col().insert_one(
+        col.insert_one(
             {
                 "wa_message_id": msg.wa_message_id,
                 "external_id": msg.external_id,
@@ -114,18 +128,37 @@ async def _handle(msg: InboundMessage) -> None:
                 "type": msg.msg_type,
                 "sender_phone": msg.sender_phone,
                 "received_at": msg.timestamp,
-                "stored_at": datetime.now(UTC),
+                "stored_at": now,
+                "claimed_at": now,
+                "processed": False,
             }
         )
+        return True
     except DuplicateKeyError:
-        return
+        pass
+    existing = col.find_one({"wa_message_id": msg.wa_message_id})
+    if existing is None or existing.get("processed") is True:
+        return False
+    claimed_at = existing.get("claimed_at")
+    if claimed_at is not None and _aware(claimed_at) > now - CLAIM_TTL:
+        return False
+    flt = {"_id": existing["_id"], "processed": existing.get("processed", False)}
+    flt["claimed_at"] = claimed_at
+    return col.find_one_and_update(flt, {"$set": {"claimed_at": now}}) is not None
 
+
+async def _handle(msg: InboundMessage) -> None:
+    if not _claim(msg):
+        return
+    # On failure the row stays processed=False and is re-claimed after CLAIM_TTL.
+    ticket_id = await _route(msg)
     try:
-        ticket_id = await _route(msg)
+        db.whatsapp_messages_col().update_one(
+            {"wa_message_id": msg.wa_message_id}, {"$set": {"processed": True}}
+        )
     except Exception:
-        # Release the claim so a redelivery can be processed.
-        db.whatsapp_messages_col().delete_one({"wa_message_id": msg.wa_message_id})
-        raise
+        # Ticket exists; a redelivery after CLAIM_TTL would reprocess it (accepted).
+        log.exception("Failed to mark WhatsApp message %s processed", msg.wa_message_id)
     if ticket_id:
         try:
             schedule_dispatch(ticket_id)
