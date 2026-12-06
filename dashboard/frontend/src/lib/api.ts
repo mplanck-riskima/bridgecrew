@@ -94,7 +94,7 @@ export const api = {
     const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
     return request<Ticket[]>(`/tickets${qs}`);
   },
-  updateTicket: (id: string, data: { status?: TicketStatus; note?: string }) =>
+  updateTicket: (id: string, data: { status?: TicketStatus; note?: string; feature_name?: string }) =>
     request<Ticket>(`/tickets/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(data),
@@ -109,6 +109,7 @@ export const api = {
     title: string;
     description: string;
     reporter_name: string;
+    feature_name?: string;
   }) =>
     request<Ticket>("/tickets", {
       method: "POST",
