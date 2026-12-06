@@ -1,5 +1,5 @@
 import { useIsMutating, useMutation, useMutationState, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import StatusBadge from "@/components/StatusBadge";
 import { api } from "@/lib/api";
 import { formatPacific, minPacificLocal } from "@/lib/pacific";
@@ -29,6 +29,8 @@ export default function TicketPanel({ ticket, orders, projectName, archived, ref
   const [note, setNote] = useState("");
   const [scheduling, setScheduling] = useState(false);
   const [runAt, setRunAt] = useState("");
+  // A text selection dragged out of the panel ends in a click on the backdrop; don't close on that.
+  const pressedBackdrop = useRef(false);
 
   // Keyed by ticket so busy and error state survive closing and reopening the panel.
   const mutationKey = ["ticket", ticket.id];
@@ -77,6 +79,7 @@ export default function TicketPanel({ ticket, orders, projectName, archived, ref
     };
     action.mutate(() => api.workTicket(ticket.id, data), {
       onSuccess: () => {
+        setPickedStatus(null);
         setScheduling(false);
         setRunAt("");
       },
@@ -84,12 +87,19 @@ export default function TicketPanel({ ticket, orders, projectName, archived, ref
   }
 
   return (
-    <div className="fixed inset-0 z-[60] flex justify-end bg-black/60" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-[60] flex justify-end bg-black/60"
+      onMouseDown={(e) => {
+        pressedBackdrop.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (pressedBackdrop.current && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-label="Ticket detail"
         className="w-full max-w-xl h-full overflow-y-auto bg-lcars-bg border-l border-lcars-border p-4 space-y-4"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
           <h2 className="text-lcars-cyan font-mono text-sm font-bold break-words min-w-0">{ticket.title}</h2>
@@ -115,11 +125,6 @@ export default function TicketPanel({ ticket, orders, projectName, archived, ref
         {refreshError && (
           <div className="text-lcars-amber font-mono text-xs">Refresh failed: {refreshError}</div>
         )}
-        {actionError && (
-          <div role="alert" className="border border-lcars-red text-lcars-red font-mono text-sm p-2 break-words">
-            {errorDetail(actionError)}
-          </div>
-        )}
 
         <div className={sectionCls}>
           <h3 className={headingCls}>Description</h3>
@@ -134,7 +139,10 @@ export default function TicketPanel({ ticket, orders, projectName, archived, ref
               className={inputCls}
               value={status}
               disabled={busy}
-              onChange={(e) => setPickedStatus(e.target.value as TicketStatus)}
+              onChange={(e) => {
+                const next = e.target.value as TicketStatus;
+                setPickedStatus(next === ticket.status ? null : next);
+              }}
             >
               {ALL_STATUSES.map((s) => (
                 <option key={s} value={s}>{capitalize(s)}</option>
@@ -159,6 +167,11 @@ export default function TicketPanel({ ticket, orders, projectName, archived, ref
               ADD NOTE
             </button>
           </div>
+          {actionError && (
+            <div role="alert" className="border border-lcars-red text-lcars-red font-mono text-sm p-2 break-words">
+              {errorDetail(actionError)}
+            </div>
+          )}
 
           {mode !== "none" && (
             <div className="flex flex-wrap gap-2 pt-2">
