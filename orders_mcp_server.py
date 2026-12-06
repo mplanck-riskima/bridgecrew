@@ -184,6 +184,8 @@ def work_ticket(ticket_id: str, run_at: str = "", force: bool = False, discord_c
     failure; check the project thread (and get_ticket) before retrying.
     The work agent should call update_ticket(status="resolved"|"waiting_owner")
     when done; get_ticket returns the exact ticket text.
+    Setting a ticket to backlog or waiting_owner cancels a pending scheduled work
+    order, so don't park a ticket you just scheduled.
     """
     body: dict = {}
     if run_at:

@@ -144,6 +144,11 @@ describe("workMode", () => {
     expect(workMode(ticket({ status: "closed" }), false)).toBe("none");
   });
 
+  it("is none without a project", () => {
+    expect(workMode(ticket({ project_id: "" }), false)).toBe("none");
+    expect(workMode(ticket({ project_id: "", status: "in_progress", related_order_id: "o1" }), false)).toBe("none");
+  });
+
   it("is rerun only when in progress with an order", () => {
     expect(workMode(ticket({ status: "in_progress", related_order_id: "o1" }), false)).toBe("rerun");
     expect(workMode(ticket({ status: "in_progress" }), false)).toBe("work");

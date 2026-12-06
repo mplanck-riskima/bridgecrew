@@ -61,7 +61,7 @@ export function sourceLabel(t: Ticket): "WhatsApp group" | "WhatsApp DM" | "Disc
 }
 
 export function workMode(t: Ticket, archived: boolean): "none" | "work" | "rerun" {
-  if (archived || isDone(t)) return "none";
+  if (archived || !t.project_id || isDone(t)) return "none";
   return t.status === "in_progress" && t.related_order_id ? "rerun" : "work";
 }
 
