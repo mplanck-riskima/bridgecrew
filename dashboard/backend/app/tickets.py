@@ -101,9 +101,10 @@ def get_ticket(ticket_id: str) -> dict:
 
 
 def append_message(ticket_id: str, text: str, wa_message_id: str, at: datetime) -> dict:
+    """Append an inbound message; idempotent per wa_message_id (a redelivery is a no-op)."""
     oid = _oid(ticket_id)
-    res = db.tickets_col().update_one(
-        {"_id": oid},
+    db.tickets_col().update_one(
+        {"_id": oid, "whatsapp_message_ids": {"$ne": wa_message_id}},
         {
             "$push": {
                 "history": {"at": at, "kind": "message", "text": text, "status": None},
@@ -112,9 +113,22 @@ def append_message(ticket_id: str, text: str, wa_message_id: str, at: datetime) 
             "$set": {"last_inbound_at": at, "updated_at": at},
         },
     )
-    if res.matched_count == 0:
-        raise TicketNotFound(ticket_id)
-    return get_ticket(ticket_id)
+    return get_ticket(ticket_id)  # raises TicketNotFound when nothing matched because it is missing
+
+
+def mark_dispatched(ticket_id: str, watermark: datetime) -> None:
+    """Record that client messages up to `watermark` (their timestamps) were dispatched."""
+    db.tickets_col().update_one({"_id": _oid(ticket_id)}, {"$set": {"last_dispatched_at": watermark}})
+
+
+def tickets_needing_dispatch() -> list[dict]:
+    """Open tickets never dispatched, or with an inbound message newer than the last dispatch."""
+    out = []
+    for doc in db.tickets_col().find({"status": {"$nin": _DONE}}):
+        last = doc.get("last_dispatched_at")
+        if last is None or _aware(doc["last_inbound_at"]) > _aware(last):
+            out.append(doc)
+    return out
 
 
 def set_status(

@@ -54,3 +54,20 @@ def test_upsert_channel_is_idempotent(mongo):
     assert mongo["whatsapp_channels"].count_documents({}) == 1
     assert t.resolve_channel("x")["discord_channel_id"] == "d2"
     assert t.resolve_channel("missing") is None
+
+
+def test_append_message_idempotent_per_wa_message_id(mongo):
+    doc = _mk()
+    later = NOW + timedelta(minutes=5)
+    t.append_message(str(doc["_id"]), "more", "wamid2", later)
+    out = t.append_message(str(doc["_id"]), "more", "wamid2", later + timedelta(minutes=1))
+    assert len(out["history"]) == 2
+    assert out["whatsapp_message_ids"] == ["wamid1", "wamid2"]
+    assert out["last_inbound_at"].replace(tzinfo=UTC) == later
+    out = t.append_message(str(doc["_id"]), "dup of first", "wamid1", later)
+    assert len(out["history"]) == 2
+
+
+def test_append_message_unknown_ticket_still_raises(mongo):
+    with pytest.raises(t.TicketNotFound):
+        t.append_message("507f1f77bcf86cd799439011", "x", "w", NOW)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,6 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import scheduler as sched
+from app import ticket_dispatch
 from app.config import settings
 from app.middleware.user_auth import require_auth
 from app.routers import activity, auth, costs, features, maintainers, orders, projects, prompts, tickets, whatsapp
@@ -18,12 +21,30 @@ from app.routers import activity, auth, costs, features, maintainers, orders, pr
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 
+log = logging.getLogger(__name__)
+
+
+async def _recover_ticket_dispatches() -> None:
+    try:
+        await ticket_dispatch.recover_pending_dispatches()
+    except Exception:
+        log.exception("Ticket dispatch recovery failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     sched.start()
+    recovery = None
+    try:
+        # Background task: Mongo may be slow or down at boot; never block startup.
+        recovery = asyncio.create_task(_recover_ticket_dispatches())
+    except Exception:
+        log.exception("Could not start ticket dispatch recovery")
     try:
         yield
     finally:
+        if recovery is not None and not recovery.done():
+            recovery.cancel()
         sched.stop()
 
 
