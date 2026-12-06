@@ -30,6 +30,7 @@ def _serialize(doc: dict) -> dict:
     doc["run_at"] = iso_z(doc.get("run_at"))
     doc["completed_at"] = iso_z(doc.get("completed_at"))
     doc.setdefault("cron_expr", "")
+    doc["next_run_at"] = iso_z(sched.next_run_at(doc["id"])) if doc.get("enabled") else None
     return doc
 
 
