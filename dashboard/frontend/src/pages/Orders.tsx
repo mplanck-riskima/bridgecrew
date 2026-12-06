@@ -9,6 +9,63 @@ const STATUS_COLORS: Record<string, string> = {
   failed: "text-lcars-red",
   skipped: "text-lcars-amber",
   unknown: "text-lcars-muted",
+  missed: "text-lcars-red",
+  superseded: "text-lcars-amber",
+};
+
+const PT = "America/Los_Angeles";
+
+// Format a Date as "YYYY-MM-DDTHH:mm" wall-clock time in Pacific.
+function toPacificLocal(d: Date): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: PT,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d);
+  const g = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${g("year")}-${g("month")}-${g("day")}T${g("hour")}:${g("minute")}`;
+}
+
+// Earliest allowed one-time run (now + 1 minute) as Pacific wall-clock, comparable as a string.
+function minPacificLocal(): string {
+  const nowPt = toPacificLocal(new Date());
+  const asUtc = new Date(nowPt + ":00Z");
+  return new Date(asUtc.getTime() + 60_000).toISOString().slice(0, 16);
+}
+
+function formatPacific(iso: string): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const s = new Intl.DateTimeFormat("en-US", {
+    timeZone: PT,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(d);
+  return `${s} PT`;
+}
+
+const isOnce = (o: Order) => !!o.run_at;
+const needsNewTime = (o: Order) =>
+  isOnce(o) && (!!o.completed_at || o.last_status === "missed" || o.last_status === "superseded");
+
+const EMPTY_FORM = {
+  name: "",
+  project_id: "",
+  prompt: "",
+  prompt_template_id: "",
+  discord_channel_id: "",
+  cron_expr: "",
+  mode: "cron" as "cron" | "once",
+  run_at_local: "",
+  enabled: true,
+  feature_name: "",
 };
 
 function isCronValid(expr: string): boolean {
@@ -43,17 +100,9 @@ export default function Orders() {
       else next.add(id);
       return next;
     });
-  const [form, setForm] = useState({
-    name: "",
-    project_id: "",
-    prompt: "",
-    prompt_template_id: "",
-    discord_channel_id: "",
-    cron_expr: "",
-    enabled: true,
-    feature_name: "",
-  });
+  const [form, setForm] = useState({ ...EMPTY_FORM });
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingOrig, setEditingOrig] = useState<Order | null>(null);
   const [saving, setSaving] = useState(false);
   const [triggering, setTriggering] = useState<string | null>(null);
 
@@ -82,31 +131,61 @@ export default function Orders() {
       prompt: s.prompt ?? "",
       prompt_template_id: s.prompt_template_id ?? "",
       discord_channel_id: s.discord_channel_id ?? "",
-      cron_expr: s.cron_expr,
+      cron_expr: s.cron_expr ?? "",
+      mode: isOnce(s) ? "once" : "cron",
+      run_at_local: s.run_at ? toPacificLocal(new Date(s.run_at)) : "",
       enabled: s.enabled,
       feature_name: s.feature_name ?? "",
     });
     setEditingId(s.id);
+    setEditingOrig(s);
     setCreating(false);
   }
 
   function cancelForm() {
     setCreating(false);
     setEditingId(null);
-    setForm({ name: "", project_id: "", prompt: "", prompt_template_id: "", discord_channel_id: "", cron_expr: "", enabled: true, feature_name: "" });
+    setEditingOrig(null);
+    setForm({ ...EMPTY_FORM });
+  }
+
+  // Original run_at as Pacific wall-clock, if editing an existing one-off.
+  const origLocal = editingOrig?.run_at ? toPacificLocal(new Date(editingOrig.run_at)) : null;
+  const onceTimeChanged = form.run_at_local !== origLocal;
+
+  function formValid(): boolean {
+    if (!form.name || !form.prompt) return false;
+    if (form.mode === "cron") return isCronValid(form.cron_expr);
+    if (!form.run_at_local) return false;
+    if (!editingId || onceTimeChanged) return form.run_at_local >= minPacificLocal();
+    return true;
   }
 
   async function save() {
     setSaving(true);
     try {
+      const { mode, run_at_local, ...rest } = form;
+      let enabled = rest.enabled;
+      let cron_expr = "";
+      let run_at = "";
+      if (mode === "cron") {
+        cron_expr = rest.cron_expr;
+      } else if (editingOrig?.run_at && !onceTimeChanged) {
+        run_at = editingOrig.run_at; // unchanged: resend original ISO (UTC)
+      } else {
+        run_at = run_at_local; // naive string: backend treats it as Pacific
+        if (editingOrig && needsNewTime(editingOrig)) enabled = true;
+      }
+      const payload = { ...rest, enabled, cron_expr, run_at };
       if (editingId) {
-        await api.updateOrder(editingId, form);
+        await api.updateOrder(editingId, payload);
         setEditingId(null);
       } else {
-        await api.createOrder(form);
+        await api.createOrder(payload);
         setCreating(false);
       }
-      setForm({ name: "", project_id: "", prompt: "", prompt_template_id: "", discord_channel_id: "", cron_expr: "", enabled: true, feature_name: "" });
+      setEditingOrig(null);
+      setForm({ ...EMPTY_FORM });
       await load();
     } catch (e) {
       alert(String(e));
@@ -116,6 +195,10 @@ export default function Orders() {
   }
 
   async function toggle(s: Order) {
+    if (needsNewTime(s)) {
+      startEdit(s); // re-enabling needs a new future run time
+      return;
+    }
     try {
       await api.updateOrder(s.id, { enabled: !s.enabled });
       await load();
@@ -190,11 +273,39 @@ export default function Orders() {
                 />
               </div>
               <div>
-                <label className={labelCls}>Cron Expression</label>
-                <CronInput
-                  value={form.cron_expr}
-                  onChange={(v) => setForm((f) => ({ ...f, cron_expr: v }))}
-                />
+                <label className={labelCls}>Schedule</label>
+                <div className="flex gap-2 mb-2">
+                  {(["cron", "once"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setForm((f) => ({ ...f, mode: m }))}
+                      className={`px-3 py-1 text-xs font-mono font-bold tracking-widest uppercase border transition-colors ${
+                        form.mode === m
+                          ? "bg-lcars-orange text-black border-lcars-orange"
+                          : "border-lcars-border text-lcars-muted hover:text-lcars-text"
+                      }`}
+                    >
+                      {m === "cron" ? "Recurring" : "One-time"}
+                    </button>
+                  ))}
+                </div>
+                {form.mode === "cron" ? (
+                  <CronInput
+                    value={form.cron_expr}
+                    onChange={(v) => setForm((f) => ({ ...f, cron_expr: v }))}
+                  />
+                ) : (
+                  <div>
+                    <label className={labelCls}>Run at (Pacific time)</label>
+                    <input
+                      type="datetime-local"
+                      className={inputCls}
+                      value={form.run_at_local}
+                      onChange={(e) => setForm((f) => ({ ...f, run_at_local: e.target.value }))}
+                    />
+                  </div>
+                )}
               </div>
               <div>
                 <label className={labelCls}>Persona (optional)</label>
@@ -241,7 +352,7 @@ export default function Orders() {
             <div className="flex gap-3">
               <button
                 onClick={save}
-                disabled={saving || !form.name || !form.prompt || !isCronValid(form.cron_expr)}
+                disabled={saving || !formValid()}
                 className="px-4 py-1.5 text-xs font-mono font-bold tracking-widest uppercase bg-lcars-orange text-black hover:bg-lcars-amber disabled:opacity-40 transition-colors"
               >
                 {saving ? "SAVING..." : "SAVE"}
@@ -275,9 +386,21 @@ export default function Orders() {
             <div className="px-3 py-1 border-b border-lcars-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
               <div className="flex items-center gap-3">
                 <span className="text-lcars-cyan font-mono text-xs font-bold tracking-widest uppercase">{s.name}</span>
-                <span className={`text-xs font-mono font-bold tracking-widest ${s.enabled ? "text-lcars-green" : "text-lcars-muted"}`}>
-                  {s.enabled ? "ENABLED" : "DISABLED"}
-                </span>
+                {isOnce(s) && (
+                  <span className="text-xs font-mono font-bold tracking-widest text-lcars-cyan">ONE-TIME</span>
+                )}
+                {(() => {
+                  const [label, cls] = s.completed_at
+                    ? ["DONE", "text-lcars-green"]
+                    : isOnce(s) && s.last_status === "missed"
+                    ? ["MISSED", "text-lcars-red"]
+                    : isOnce(s) && s.last_status === "superseded"
+                    ? ["SUPERSEDED", "text-lcars-amber"]
+                    : s.enabled
+                    ? ["ENABLED", "text-lcars-green"]
+                    : ["DISABLED", "text-lcars-muted"];
+                  return <span className={`text-xs font-mono font-bold tracking-widest ${cls}`}>{label}</span>;
+                })()}
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -310,10 +433,19 @@ export default function Orders() {
             <div className="p-4">
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs font-mono">
                 <div>
-                  <span className="text-lcars-muted tracking-widest">CRON</span>
-                  <div className="text-lcars-amber mt-0.5">{s.cron_expr}</div>
-                  {safeDescribe(s.cron_expr) && (
-                    <div className="text-lcars-muted text-[10px] mt-0.5">{safeDescribe(s.cron_expr)}</div>
+                  {isOnce(s) ? (
+                    <>
+                      <span className="text-lcars-muted tracking-widest">RUN AT</span>
+                      <div className="text-lcars-amber mt-0.5">{formatPacific(s.run_at!)}</div>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-lcars-muted tracking-widest">CRON</span>
+                      <div className="text-lcars-amber mt-0.5">{s.cron_expr}</div>
+                      {safeDescribe(s.cron_expr) && (
+                        <div className="text-lcars-muted text-[10px] mt-0.5">{safeDescribe(s.cron_expr)}</div>
+                      )}
+                    </>
                   )}
                 </div>
                 <div>

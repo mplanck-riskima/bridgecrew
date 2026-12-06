@@ -43,10 +43,12 @@ export interface Order {
   prompt_template_id: string;
   discord_channel_id: string | null;
   cron_expr: string;
+  run_at?: string | null;
+  completed_at?: string | null;
   enabled: boolean;
   feature_name?: string;
   last_run: string | null;
-  last_status: "dispatched" | "failed" | "skipped" | "unknown";
+  last_status: "dispatched" | "failed" | "skipped" | "unknown" | "missed" | "superseded";
 }
 
 export interface ProjectMaintainer {
