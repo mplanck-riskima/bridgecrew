@@ -16,7 +16,7 @@ from app import scheduler as sched
 from app import ticket_dispatch
 from app.config import settings
 from app.middleware.user_auth import require_auth
-from app.routers import activity, auth, costs, features, maintainers, notice, orders, projects, prompts, tickets, whatsapp
+from app.routers import activity, auth, costs, features, maintainers, notice, orders, projects, prompts, ticket_intake, tickets, whatsapp
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -72,6 +72,9 @@ app.include_router(whatsapp.router, prefix="/api")
 
 # External notice endpoint — authenticated by its own dedicated NOTICE_API_KEY
 app.include_router(notice.router, prefix="/api")
+
+# External ticket intake — authenticated by its own dedicated TICKET_API_KEY
+app.include_router(ticket_intake.router, prefix="/api")
 
 # Dashboard + bot API routes — protected by require_auth
 _auth = [Depends(require_auth)]

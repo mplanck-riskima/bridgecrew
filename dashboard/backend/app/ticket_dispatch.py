@@ -7,7 +7,7 @@ import logging
 from datetime import UTC, datetime
 
 from app import tickets
-from app.models.ticket import TicketStatus
+from app.models.ticket import NO_WHATSAPP_SOURCES, TicketStatus
 from app.routers.orders import _dispatch_to_discord, _get_bot_id
 
 log = logging.getLogger(__name__)
@@ -46,6 +46,9 @@ def _first_dispatch(ticket: dict) -> bool:
     return ticket.get("status") == TicketStatus.NEW.value and ticket.get("last_dispatched_at") is None
 
 
+FEATURE_HINT = "- This ticket has no feature. If one clearly applies, set it with update_ticket(feature_name=...)."
+
+
 def build_prompt(ticket: dict, bot_id: str) -> str:
     tid = str(ticket["_id"])
     reporter = ticket.get("reporter") or {}
@@ -58,9 +61,10 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
     head = (
         f"{mention}{what} from {clean_client_text(reporter.get('name'), 64) or 'unknown'} "
         f"({clean_client_text(reporter.get('phone'), 64) or 'unknown'}) via WhatsApp {ticket.get('source_type', 'dm')}.\n"
-        f"Ticket title: {clean_client_text(ticket.get('title'), 80)}\n\n"
+        f"Ticket title: {' '.join(clean_client_text(ticket.get('title'), 80).split())}\n\n"
         "Messages (oldest first):\n"
     )
+    hint = "" if ticket.get("feature_name") else f"\n{FEATURE_HINT}"
     tail = (
         "\n\nChoose one:\n"
         "1. Fix it in place now.\n"
@@ -69,6 +73,7 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
         "Record the outcome with `update_ticket`. Replies to DMs are sent immediately; "
         "replies to groups become drafts that need owner approval. "
         "Never invent fixes or promise timelines you can't keep."
+        f"{hint}"
         f"\n\n[order]\n[scheduled-project:{project_id}]"
     )
     msgs = new_messages(ticket)
@@ -88,7 +93,7 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
 
 
 def _never_dispatched(ticket: dict) -> bool:
-    return ticket.get("source_type") == "discord" or ticket.get("status") == TicketStatus.BACKLOG.value
+    return ticket.get("source_type") in NO_WHATSAPP_SOURCES or ticket.get("status") == TicketStatus.BACKLOG.value
 
 
 async def dispatch_now(ticket_id: str) -> str:

@@ -2003,7 +2003,18 @@ class ClaudePromptCog(commands.Cog):
             _order_feat = next(
                 (f for f in _order_feats if f.get("name") == order_feature_name), None
             )
-            if _order_feat:
+            # Don't reopen finished work, or take over a session a running agent holds.
+            # The order then runs like one with no feature: on the thread's current session.
+            _skip_reason = ""
+            if _order_feat and _order_feat.get("status") == "completed":
+                _skip_reason = "it is completed"
+            elif _order_feat and agent_id is None:
+                from core.agents import agent_held_features as _held_for_order
+                if order_feature_name in await _held_for_order(project_dir):
+                    _skip_reason = "an agent thread holds it"
+            if _skip_reason:
+                log.warning("Order feature '%s' ignored: %s", order_feature_name, _skip_reason)
+            elif _order_feat:
                 feature = Feature.from_dict(order_feature_name, _order_feat)
                 _active_sess = next(
                     (s.get("session_id") for s in _order_feat.get("sessions", [])

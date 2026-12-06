@@ -3,6 +3,7 @@ import { useState } from "react";
 import { api } from "@/lib/api";
 import { errorDetail } from "@/lib/tickets";
 import type { Project } from "@/lib/types";
+import FeatureSelect from "./FeatureSelect";
 import { inputCls, labelCls, primaryBtn, secondaryBtn } from "./shared";
 
 interface Props {
@@ -16,6 +17,7 @@ export default function NewTicketForm({ projects, initialProjectId, onClose }: P
   const queryClient = useQueryClient();
   const [projectId, setProjectId] = useState(initialProjectId ?? "");
   const [title, setTitle] = useState("");
+  const [feature, setFeature] = useState("");
   const [description, setDescription] = useState("");
 
   const create = useMutation({
@@ -25,6 +27,7 @@ export default function NewTicketForm({ projects, initialProjectId, onClose }: P
         title: title.trim(),
         description: description.trim(),
         reporter_name: "dashboard",
+        ...(feature ? { feature_name: feature } : {}),
       }),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["tickets"] }),
   });
@@ -43,13 +46,17 @@ export default function NewTicketForm({ projects, initialProjectId, onClose }: P
       <div className="p-4 space-y-4">
         <label className="block">
           <span className={labelCls}>Project</span>
-          <select className={inputCls} value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+          <select className={inputCls} value={projectId} onChange={(e) => {
+            setProjectId(e.target.value);
+            setFeature("");
+          }}>
             <option value="">Select a project</option>
             {projects.map((p) => (
               <option key={p.project_id} value={p.project_id}>{p.name}</option>
             ))}
           </select>
         </label>
+        <FeatureSelect projectId={projectId} value={feature} onChange={setFeature} />
         <label className="block">
           <span className={labelCls}>Title</span>
           <input

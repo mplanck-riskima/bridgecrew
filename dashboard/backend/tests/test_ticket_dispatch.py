@@ -375,3 +375,24 @@ def test_lifespan_does_not_block_on_slow_recovery(monkeypatch):
     with _lifespan_client(monkeypatch) as c:
         assert c.get("/health").status_code == 200
     assert time.monotonic() - start < 5
+
+
+FEATURE_HINT = "This ticket has no feature"
+
+
+def test_triage_prompt_asks_for_feature_only_when_missing(ticket):
+    assert FEATURE_HINT in ticket_dispatch.build_prompt(ticket, "BOT")
+    _set_text(ticket, "x" * 5000)
+    assert len(ticket_dispatch.build_prompt(ticket, "BOT")) <= 2000
+    ticket["feature_name"] = "billing"
+    assert FEATURE_HINT not in ticket_dispatch.build_prompt(ticket, "BOT")
+
+
+def test_work_prompt_asks_for_feature_only_when_missing(ticket):
+    from app.ticket_work import PROMPT_LIMIT, build_work_prompt
+
+    _set_text(ticket, "x" * 5000)
+    prompt = build_work_prompt(ticket)
+    assert FEATURE_HINT in prompt and len(prompt) <= PROMPT_LIMIT
+    ticket["feature_name"] = "billing"
+    assert FEATURE_HINT not in build_work_prompt(ticket)

@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
 from app import db, reply_limits, scheduler as sched, tickets as store
-from app.models.ticket import TicketStatus
+from app.models.ticket import NO_WHATSAPP_SOURCES, FeatureName, TicketStatus
 from app.order_time import iso_z, parse_run_at
 from app.routers import orders as orders_router
 from app.routers.orders import _dispatch_to_discord
@@ -53,6 +53,7 @@ class TicketPatch(BaseModel):
     status: TicketStatus | None = None
     note: str = ""
     related_order_id: str | None = None
+    feature_name: FeatureName | None = None
 
 
 class TicketCreate(BaseModel):
@@ -61,6 +62,7 @@ class TicketCreate(BaseModel):
     description: TicketDescription = ""
     discord_channel_id: str = ""
     reporter_name: str = ""
+    feature_name: FeatureName = ""
 
 
 class ChannelBody(BaseModel):
@@ -84,7 +86,8 @@ def list_tickets(project_id: str | None = None, status: str | None = None) -> li
 def create_ticket(body: TicketCreate) -> dict:
     return _serialize(
         store.create_discord_ticket(
-            body.project_id, body.title, body.description, body.discord_channel_id, body.reporter_name
+            body.project_id, body.title, body.description, body.discord_channel_id, body.reporter_name,
+            body.feature_name,
         )
     )
 
@@ -109,6 +112,8 @@ def _supersede_quietly(order_id: str, ticket_id: str) -> None:
 @router.patch("/tickets/{ticket_id}")
 def patch_ticket(ticket_id: str, body: TicketPatch) -> dict:
     try:
+        if body.feature_name is not None:
+            store.set_feature(ticket_id, body.feature_name)
         if body.status is not None:
             doc = store.set_status(ticket_id, body.status, body.note, body.related_order_id or "")
             if doc.get("status") in _CANCELS_WORK_STATUSES and doc.get("related_order_id"):
@@ -181,7 +186,7 @@ async def work_ticket(ticket_id: str, body: WorkBody | None = None) -> dict:
         "run_at": run_at,
         "completed_at": None,
         "enabled": True,
-        "feature_name": "",
+        "feature_name": ticket.get("feature_name", ""),
         "last_run": None,
         "last_status": "unknown",
         "ticket_id": ticket_id,
@@ -307,7 +312,7 @@ async def reply_to_ticket(ticket_id: str, body: ReplyBody):
         ticket = store.get_ticket(ticket_id)
     except store.TicketNotFound:
         raise HTTPException(status_code=404, detail="Ticket not found")
-    if ticket.get("source_type") == "discord":
+    if ticket.get("source_type") in NO_WHATSAPP_SOURCES:
         raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
     text = body.text
     if ticket.get("source_type") == "group":
@@ -363,7 +368,7 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
     edited = body.text if body else None
     try:
         ticket = store.get_ticket(ticket_id)
-        if ticket.get("source_type") == "discord":
+        if ticket.get("source_type") in NO_WHATSAPP_SOURCES:
             raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
         if ticket.get("source_type") != "group":
             raise HTTPException(status_code=409, detail="Only group drafts can be approved")
@@ -408,7 +413,7 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
 @router.post("/tickets/{ticket_id}/drafts/{draft_id}/reject")
 def reject_draft(ticket_id: str, draft_id: str) -> dict:
     try:
-        if store.get_ticket(ticket_id).get("source_type") == "discord":
+        if store.get_ticket(ticket_id).get("source_type") in NO_WHATSAPP_SOURCES:
             raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
         store.reject_draft(ticket_id, draft_id)
     except (store.TicketNotFound, store.DraftNotFound):

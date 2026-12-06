@@ -45,6 +45,7 @@ export interface Order {
   cron_expr: string;
   run_at?: string | null;
   completed_at?: string | null;
+  next_run_at?: string | null;
   enabled: boolean;
   feature_name?: string;
   last_run: string | null;
@@ -82,7 +83,10 @@ export interface Ticket {
   body: string;
   status: TicketStatus;
   reporter: { name: string; phone: string };
-  source_type: "group" | "dm" | "discord";
+  source_type: "group" | "dm" | "discord" | "external";
+  source_id?: string;
+  feature_name?: string;
+  last_dispatched_at?: string | null;
   created_by?: string;
   related_order_id?: string | null;
   history: { at: string; kind: string; text: string; status?: TicketStatus | null }[];

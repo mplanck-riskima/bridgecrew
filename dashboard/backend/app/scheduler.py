@@ -62,6 +62,12 @@ async def _fire_maintainer(maintainer_id: str) -> None:
     log.info("Maintainer %s result: %s %s", maintainer_id, status, detail)
 
 
+def next_run_at(order_id: str) -> datetime | None:
+    """When the scheduler will next fire this order, or None if it has no live job."""
+    job = get_scheduler().get_job(order_id)
+    return getattr(job, "next_run_time", None)
+
+
 def reload_schedules() -> None:
     """Sync all enabled schedules from MongoDB into APScheduler.
 

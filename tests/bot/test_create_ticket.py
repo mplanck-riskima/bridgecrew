@@ -37,6 +37,16 @@ def env(fake_bot, monkeypatch):
         calls.append(args)
         return {"id": "abcdef1234567890"}
     monkeypatch.setattr(bridgecrew_client, "create_ticket", fake_create)
+    # Never reach a real feature-mcp server: it would register these temp projects
+    from core import mcp_client
+
+    async def _none(*a, **k):
+        return None
+
+    async def _empty(*a, **k):
+        return []
+    monkeypatch.setattr(mcp_client, "get_session_feature", _none)
+    monkeypatch.setattr(mcp_client, "get_features", _empty)
     return SimpleNamespace(bot=bot, project=project, project_dir=project_dir, calls=calls,
                            cog=TicketCog(bot), tmp_path=tmp_path)
 
@@ -169,3 +179,53 @@ async def test_success_without_id_omits_id_fragment(env, monkeypatch, resp):
     text, eph = _sent(inter)[0]
     assert text.startswith("🎫 Ticket created: Fix it (backlog)") and not eph
     assert "``" not in text and "None" not in text
+
+
+@pytest.fixture
+def feats(monkeypatch):
+    """Fake feature-mcp: set feats.list; no session-bound feature."""
+    from core import mcp_client
+    box = SimpleNamespace(list=[], boom=False)
+
+    async def _features(project_dir):
+        if box.boom:
+            raise RuntimeError("mcp down")
+        return box.list
+
+    async def _session(*a, **k):
+        return None
+    monkeypatch.setattr(mcp_client, "get_features", _features)
+    monkeypatch.setattr(mcp_client, "get_session_feature", _session)
+    return box
+
+
+def _active(env, name):
+    update_project_state(env.project_dir, lambda s: s.__setitem__("active_feature_name", name))
+
+
+@pytest.mark.parametrize("status,expected", [("active", ("billing",)), ("completed", ())])
+async def test_ticket_records_threads_open_feature(env, feats, status, expected):
+    _active(env, "billing")
+    feats.list = [{"name": "billing", "status": status}]
+    await env.cog.create_ticket.callback(env.cog, _inter(), "T")
+    assert env.calls[0][5:] == expected
+
+
+async def test_ticket_from_agent_thread_records_agents_feature(env, feats):
+    cwd = env.tmp_path / "wt2"
+    cwd.mkdir()
+    agent = Agent(thread_id=AGENT_TID, project=env.project.name, name="a", feature_name="agent-feat",
+                  cwd=str(cwd), worktree=str(cwd), branch="agent/a", session_id="s")
+    save_agent(env.project_dir, agent)
+    env.bot.project_manager.register_agent(agent)
+    _active(env, "billing")
+    feats.list = [{"name": "billing", "status": "active"}, {"name": "agent-feat", "status": "active"}]
+    await env.cog.create_ticket.callback(env.cog, _inter(AGENT_TID), "T")
+    assert env.calls[0][5:] == ("agent-feat",)
+
+
+async def test_ticket_still_created_when_feature_lookup_fails(env, feats):
+    _active(env, "billing")
+    feats.boom = True
+    await env.cog.create_ticket.callback(env.cog, _inter(), "T")
+    assert len(env.calls) == 1 and env.calls[0][5:] == ()

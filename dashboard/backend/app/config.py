@@ -24,6 +24,10 @@ class BridgeCrewSettings(BaseSettings):
     # Unlocks nothing else. Endpoint is disabled (503) when unset.
     NOTICE_API_KEY: str = ""
 
+    # Dedicated key for POST /api/ticket-intake (external systems filing tickets).
+    # Unlocks nothing else. Endpoint is disabled (503) when unset.
+    TICKET_API_KEY: str = ""
+
     # Discord bot token for posting scheduled prompts (bot ID is resolved automatically)
     DISCORD_TOKEN: str = ""
     DISCORD_GUILD_ID: str = ""

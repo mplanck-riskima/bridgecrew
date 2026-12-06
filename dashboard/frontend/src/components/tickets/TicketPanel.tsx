@@ -6,6 +6,7 @@ import { formatPacific, minPacificLocal } from "@/lib/pacific";
 import { ALL_STATUSES, canSchedule, errorDetail, sourceLabel, workMode } from "@/lib/tickets";
 import type { Order, Ticket, TicketStatus } from "@/lib/types";
 import { capitalize } from "@/lib/utils";
+import FeatureSelect from "./FeatureSelect";
 import { inputCls, labelCls, LinkedOrder, primaryBtn, secondaryBtn } from "./shared";
 
 interface Props {
@@ -125,6 +126,13 @@ export default function TicketPanel({ ticket, orders, projectName, archived, ref
         {refreshError && (
           <div className="text-lcars-amber font-mono text-xs">Refresh failed: {refreshError}</div>
         )}
+
+        <FeatureSelect
+          projectId={ticket.project_id}
+          value={ticket.feature_name ?? ""}
+          disabled={busy}
+          onChange={(feature_name) => action.mutate(() => api.updateTicket(ticket.id, { feature_name }))}
+        />
 
         <div className={sectionCls}>
           <h3 className={headingCls}>Description</h3>

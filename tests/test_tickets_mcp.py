@@ -207,3 +207,24 @@ def test_send_tools_use_35s_timeout_others_10s(monkeypatch):
     m.reject_reply_draft("t1", "d1")
     m.get_ticket("t1")
     assert seen == [35, 35, 10, 10]
+
+
+def test_update_ticket_sends_feature_name():
+    with patch.object(m, "_api", return_value={}) as a:
+        m.update_ticket("t1", feature_name="billing")
+    a.assert_called_once_with("patch", "/api/tickets/t1", json={"feature_name": "billing"})
+
+
+def test_create_ticket_sends_feature_name():
+    with patch.object(m, "_api_with_body", return_value={"ok": True}) as a:
+        m.create_ticket("p1", "T", feature_name="billing")
+    assert a.call_args.kwargs["json"]["feature_name"] == "billing"
+
+
+def test_outside_tickets_are_marked_untrusted():
+    outside, ours = {"id": "t1", "source_type": "external"}, {"id": "t2", "source_type": "discord"}
+    with patch.object(m, "_api", return_value=dict(outside)):
+        assert m.get_ticket("t1")["untrusted_text"] is True
+    with patch.object(m, "_api", return_value=[dict(outside), dict(ours)]):
+        got = m.list_tickets("p1")
+    assert [t.get("untrusted_text") for t in got] == [True, None]
