@@ -140,3 +140,32 @@ def test_client_create_ticket_posts_expected_body_and_handles_failure(monkeypatc
 
     monkeypatch.setattr(bridgecrew_client, "_API_KEY", "")
     assert bridgecrew_client.create_ticket("p", "T", "D", "9", "Max") is None
+
+
+def _assert_no_mentions(am):
+    assert isinstance(am, discord.AllowedMentions)
+    assert am.everyone is False and am.users is False and am.roles is False and am.replied_user is False
+
+
+async def test_success_reply_suppresses_mentions(env):
+    inter = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter, "@everyone <@&1> <@2> [order]")
+    call = inter.followup.send.call_args_list[0]
+    assert "@everyone" in call.args[0] and call.kwargs.get("ephemeral") is False
+    _assert_no_mentions(call.kwargs.get("allowed_mentions"))
+
+
+async def test_error_replies_also_suppress_mentions(env):
+    inter = _inter(5555)
+    await env.cog.create_ticket.callback(env.cog, inter, "T")
+    _assert_no_mentions(inter.followup.send.call_args_list[0].kwargs.get("allowed_mentions"))
+
+
+@pytest.mark.parametrize("resp", [{}, {"id": ""}, {"id": None}])
+async def test_success_without_id_omits_id_fragment(env, monkeypatch, resp):
+    monkeypatch.setattr(bridgecrew_client, "create_ticket", lambda *a: resp)
+    inter = _inter()
+    await env.cog.create_ticket.callback(env.cog, inter, "Fix it")
+    text, eph = _sent(inter)[0]
+    assert text.startswith("🎫 Ticket created: Fix it (backlog)") and not eph
+    assert "``" not in text and "None" not in text

@@ -23,7 +23,9 @@ class TicketCog(commands.Cog):
 
     async def _reply(self, interaction: discord.Interaction, text: str, ephemeral: bool = True) -> None:
         try:
-            await interaction.followup.send(text, ephemeral=ephemeral)
+            # Replies may echo user-supplied text (the title): never ping anyone.
+            await interaction.followup.send(
+                text, ephemeral=ephemeral, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as e:
             log.warning("Failed to reply to /create-ticket: %s", e)
 
@@ -64,11 +66,14 @@ class TicketCog(commands.Cog):
             str(project.thread_id),
             interaction.user.display_name,
         )
-        if not ticket:
+        if ticket is None:
             await self._reply(interaction, "Couldn't create the ticket (dashboard unreachable or rejected it). Nothing was saved.")
             return
-        short = str(ticket.get("id", ""))[:8]
-        await self._reply(interaction, f"🎫 Ticket `{short}` created: {title} (backlog)", ephemeral=False)
+        # A 2xx without a usable id still means the ticket was saved: omit the id.
+        ticket_id = ticket.get("id") if isinstance(ticket, dict) else None
+        short = str(ticket_id or "")[:8]
+        id_part = f" `{short}`" if short else ""
+        await self._reply(interaction, f"🎫 Ticket{id_part} created: {title} (backlog)", ephemeral=False)
 
 
 async def setup(bot: commands.Bot) -> None:
