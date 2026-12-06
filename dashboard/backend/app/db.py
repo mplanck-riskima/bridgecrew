@@ -80,6 +80,13 @@ def whatsapp_messages_col() -> Collection:
     return col
 
 
+def whatsapp_unmapped_col() -> Collection:
+    """One row per unmapped WhatsApp sender that has already been announced."""
+    col = get_db()["whatsapp_unmapped"]
+    col.create_index([("external_id", ASCENDING)], unique=True, background=True)
+    return col
+
+
 def _ensure_activity_expires_at_index() -> None:
     """Sparse TTL index on expires_at for per-maintainer-run retention."""
     col = get_db()["activity"]

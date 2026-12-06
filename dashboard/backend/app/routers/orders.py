@@ -203,9 +203,11 @@ async def _get_bot_id() -> str:
     return ""
 
 
-async def _dispatch_to_discord(channel_id: str, content: str) -> tuple[str, str]:
+async def _dispatch_to_discord(channel_id: str, content: str, suppress_mentions: bool = False) -> tuple[str, str]:
     """POST a message to a Discord channel via the REST API.
 
+    suppress_mentions=True sends allowed_mentions={"parse": []} so the message
+    pings nobody (use for content that echoes untrusted text).
     Returns (status, detail) where status is 'dispatched', 'skipped', or 'failed'.
     """
     if not settings.DISCORD_TOKEN:
@@ -217,7 +219,9 @@ async def _dispatch_to_discord(channel_id: str, content: str) -> tuple[str, str]
         "Authorization": f"Bot {settings.DISCORD_TOKEN}",
         "Content-Type": "application/json",
     }
-    payload = {"content": content}
+    payload: dict = {"content": content}
+    if suppress_mentions:
+        payload["allowed_mentions"] = {"parse": []}
 
     try:
         async with httpx.AsyncClient(timeout=10) as client:

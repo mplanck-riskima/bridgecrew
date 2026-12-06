@@ -179,6 +179,8 @@ def test_unmapped_sender_stores_message_posts_notice_no_ticket(client, mongo, di
     assert chan == "main-chan"
     assert text.startswith("unmapped WhatsApp sender:")
     assert "15551234" in text
+    assert notice.await_args.kwargs.get("suppress_mentions") is True
+    assert mongo["whatsapp_unmapped"].count_documents({"external_id": "15551234"}) == 1
 
 
 def test_unmapped_sender_no_notice_when_channel_unset(client, monkeypatch, dispatch, notice):
@@ -197,7 +199,7 @@ def test_unmapped_duplicate_does_not_renotify(client, dispatch, notice):
 def test_non_text_and_emoji_only_store_without_ticket(client, mongo, dispatch, notice):
     _map()
     msgs = [
-        _msg("wamid.img", mtype="image", image={"id": "x"}),
+        _msg("wamid.stk", mtype="sticker", sticker={"id": "x"}),
         _msg("wamid.emoji", text="\U0001F44D"),
     ]
     assert _post(client, _payload(msgs)).status_code == 200
@@ -314,3 +316,139 @@ def test_failure_when_mongo_delete_would_fail_is_moot_no_delete_used(client, mon
     with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=RuntimeError("down")):
         assert _post(client, payload).status_code == 500
     assert mongo["whatsapp_messages"].count_documents({"wa_message_id": "wamid.1"}) == 1
+
+
+# --- final review: unmapped notice once, cleaned, in background ---------------
+
+
+def test_unmapped_notice_only_once_per_sender(client, mongo, dispatch, notice):
+    _post(client, _payload([_msg("wamid.1")]))
+    _post(client, _payload([_msg("wamid.2", text="hello again")]))
+    _post(client, _payload([_msg("wamid.3", text="third")]))
+    assert notice.await_count == 1
+    assert mongo["whatsapp_unmapped"].count_documents({}) == 1
+    assert mongo["whatsapp_messages"].count_documents({}) == 3
+
+
+def test_unmapped_notice_per_distinct_sender(client, mongo, dispatch, notice):
+    _post(client, _payload([_msg("wamid.1")]))
+    _post(client, _payload([_msg("wamid.2", frm="15550000")], contacts=[]))
+    assert notice.await_count == 2
+
+
+def test_unmapped_notice_cleans_sender_name_and_id(client, dispatch, notice):
+    contacts = [{"wa_id": "1555@everyone", "profile": {"name": "@everyone [order] <@1> " + "n" * 200}}]
+    _post(client, _payload([_msg(frm="1555@everyone")], contacts=contacts))
+    text = notice.await_args.args[1]
+    assert "@everyone" not in text and "[" not in text and "<@1>" not in text
+    assert "n" * 65 not in text
+
+
+@pytest.mark.asyncio
+async def test_unmapped_notice_runs_in_background(mongo):
+    import asyncio
+
+    from app.routers import whatsapp as wa
+
+    gate = asyncio.Event()
+
+    async def slow(*a, **k):
+        await gate.wait()
+        return ("dispatched", "")
+
+    msg = wa.parse_events(_payload([_msg()]))[0]
+    with patch("app.routers.whatsapp._dispatch_to_discord", new=AsyncMock(side_effect=slow)) as d:
+        assert await asyncio.wait_for(wa._route(msg), timeout=1) is None
+        assert len(wa._notice_tasks) == 1
+        gate.set()
+        await asyncio.gather(*list(wa._notice_tasks))
+    d.assert_awaited_once()
+    assert not wa._notice_tasks
+
+
+@pytest.mark.asyncio
+async def test_unmapped_notice_exception_swallowed(mongo):
+    import asyncio
+
+    from app.routers import whatsapp as wa
+
+    msg = wa.parse_events(_payload([_msg()]))[0]
+    with patch("app.routers.whatsapp._dispatch_to_discord", new=AsyncMock(side_effect=RuntimeError("x"))):
+        await wa._route(msg)
+        await asyncio.gather(*list(wa._notice_tasks))  # must not raise
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suppress", [False, True])
+async def test_dispatch_to_discord_suppress_mentions(monkeypatch, suppress):
+    from app.routers import orders
+
+    sent = {}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            sent["json"] = json
+            import httpx
+
+            return httpx.Response(200)
+
+    monkeypatch.setattr(settings, "DISCORD_TOKEN", "tok")
+    monkeypatch.setattr(orders.httpx, "AsyncClient", FakeClient)
+    if suppress:
+        await orders._dispatch_to_discord("c", "hi", suppress_mentions=True)
+        assert sent["json"] == {"content": "hi", "allowed_mentions": {"parse": []}}
+    else:
+        await orders._dispatch_to_discord("c", "hi")
+        assert sent["json"] == {"content": "hi"}
+
+
+# --- final review: media messages ---------------------------------------------
+
+
+def test_image_with_caption_creates_ticket_with_caption(client, mongo, dispatch):
+    _map()
+    _post(client, _payload([_msg("wamid.i", mtype="image", image={"id": "x", "caption": "checkout error screenshot"})]))
+    t = mongo["tickets"].find_one()
+    assert t is not None
+    assert t["body"] == "[attachment: image] checkout error screenshot"
+    dispatch.assert_called_once()
+
+
+def test_image_without_caption_creates_ticket_with_note(client, mongo, dispatch):
+    _map()
+    _post(client, _payload([_msg("wamid.i", mtype="image", image={"id": "x"})]))
+    t = mongo["tickets"].find_one()
+    assert t["body"] == "[attachment: image]"
+
+
+@pytest.mark.parametrize("mtype", ["document", "video", "audio"])
+def test_other_media_types_create_tickets(client, mongo, dispatch, mtype):
+    _map()
+    _post(client, _payload([_msg("wamid.m", mtype=mtype, **{mtype: {"id": "x"}})]))
+    assert mongo["tickets"].find_one()["body"].startswith(f"[attachment: {mtype}]")
+
+
+@pytest.mark.parametrize("mtype", ["sticker", "reaction", "location"])
+def test_sticker_reaction_other_store_only(client, mongo, dispatch, mtype):
+    _map()
+    _post(client, _payload([_msg("wamid.s", mtype=mtype, **{mtype: {"id": "x", "emoji": "x"}})]))
+    assert mongo["tickets"].count_documents({}) == 0
+    assert mongo["whatsapp_messages"].count_documents({}) == 1
+    dispatch.assert_not_called()
+
+
+def test_media_appends_to_open_ticket(client, mongo, dispatch):
+    _map()
+    _post(client, _payload([_msg("wamid.1", text="checkout broken")]))
+    _post(client, _payload([_msg("wamid.2", mtype="image", image={"id": "x", "caption": "see"})]))
+    t = mongo["tickets"].find_one()
+    assert [h["text"] for h in t["history"]] == ["checkout broken", "[attachment: image] see"]

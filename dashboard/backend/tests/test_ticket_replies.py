@@ -276,3 +276,17 @@ def test_approve_dm_source_draft_409(client, send, discord):
     draft = t.create_draft(str(tk["_id"]), "sneaky")
     assert _approve(client, tk["_id"], draft["id"]).status_code == 409
     send.assert_not_awaited()
+
+
+# --- final review: echoes never ping -----------------------------------------
+
+
+def test_echoes_suppress_mentions(client, send, discord):
+    tk = _dm()
+    client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H)
+    assert discord.await_args.kwargs.get("suppress_mentions") is True
+    g = _grp()
+    d = _draft(client, g["_id"])
+    assert discord.await_args.kwargs.get("suppress_mentions") is True
+    _approve(client, g["_id"], d)
+    assert discord.await_args.kwargs.get("suppress_mentions") is True

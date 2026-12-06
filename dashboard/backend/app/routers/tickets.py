@@ -106,7 +106,9 @@ async def _echo(ticket: dict, content: str) -> None:
         if channel is None:
             log.warning("No channel mapping for ticket %s; skipping echo", ticket["_id"])
             return
-        status, detail = await _dispatch_to_discord(channel["discord_channel_id"], content[:ECHO_LIMIT])
+        status, detail = await _dispatch_to_discord(
+            channel["discord_channel_id"], content[:ECHO_LIMIT], suppress_mentions=True
+        )
         if status != "dispatched":
             log.warning("Ticket %s echo %s: %s", ticket["_id"], status, detail)
     except Exception:

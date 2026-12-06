@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -15,13 +16,16 @@ from pymongo.errors import DuplicateKeyError
 from app import db, tickets
 from app.config import settings
 from app.routers.orders import _dispatch_to_discord
-from app.ticket_dispatch import schedule_dispatch
+from app.ticket_dispatch import clean_client_text, schedule_dispatch
 from app.whatsapp import verify_signature
 
 log = logging.getLogger(__name__)
 router = APIRouter()
 
 CLAIM_TTL = timedelta(seconds=60)
+MEDIA_TYPES = ("image", "document", "video", "audio")  # become tickets via a text note
+
+_notice_tasks: set[asyncio.Task] = set()  # strong refs so background notices aren't GC'd
 
 
 @dataclass
@@ -67,6 +71,10 @@ def parse_events(payload: dict) -> list[InboundMessage]:
                 text = None
                 if mtype == "text":
                     text = (m.get("text") or {}).get("body")
+                elif mtype in MEDIA_TYPES:
+                    media = m.get(mtype) if isinstance(m.get(mtype), dict) else {}
+                    caption = str(media.get("caption") or "").strip()
+                    text = f"[attachment: {mtype}]" + (f" {caption}" if caption else "")
                 group_id = m.get("group_id")
                 out.append(
                     InboundMessage(
@@ -95,15 +103,34 @@ async def verify_webhook(
     raise HTTPException(status_code=403, detail="Verification failed")
 
 
-async def _notify_unmapped(msg: InboundMessage) -> None:
+async def _notify_unmapped(channel: str, msg: InboundMessage) -> None:
+    text = (
+        f"unmapped WhatsApp sender: {clean_client_text(msg.external_id, 128)} ({msg.kind}) "
+        f"{clean_client_text(msg.sender_name, 64)}"
+    ).rstrip()
+    try:
+        await _dispatch_to_discord(channel, text, suppress_mentions=True)
+    except Exception:
+        log.exception("Failed to post unmapped-sender notice")
+
+
+def _announce_unmapped(msg: InboundMessage) -> None:
+    """Post the unmapped-sender notice once per external_id, in the background."""
     channel = settings.DISCORD_CHANNEL_ID
     if not channel:
         return
-    text = f"unmapped WhatsApp sender: {msg.external_id} ({msg.kind}) {msg.sender_name}".rstrip()
     try:
-        await _dispatch_to_discord(channel, text)
+        db.whatsapp_unmapped_col().insert_one(
+            {"external_id": msg.external_id, "kind": msg.kind, "first_seen_at": datetime.now(UTC)}
+        )
+    except DuplicateKeyError:
+        return  # already announced
     except Exception:
-        log.exception("Failed to post unmapped-sender notice")
+        log.exception("Failed to record unmapped sender %s", msg.external_id)
+        return
+    task = asyncio.get_running_loop().create_task(_notify_unmapped(channel, msg))
+    _notice_tasks.add(task)
+    task.add_done_callback(_notice_tasks.discard)
 
 
 def _aware(dt: datetime) -> datetime:
@@ -180,12 +207,12 @@ async def _handle(msg: InboundMessage) -> None:
 async def _route(msg: InboundMessage) -> str | None:
     """Create/append the ticket for a message; returns its id, or None if no ticket."""
     text = (msg.text or "").strip()
-    if msg.msg_type != "text" or not any(c.isalnum() for c in text):
+    if (msg.msg_type != "text" and msg.msg_type not in MEDIA_TYPES) or not any(c.isalnum() for c in text):
         return None
 
     channel = tickets.resolve_channel(msg.external_id)
     if channel is None:
-        await _notify_unmapped(msg)
+        _announce_unmapped(msg)
         return None
 
     project_id = channel["project_id"]
