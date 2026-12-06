@@ -62,6 +62,61 @@ async def _fire_maintainer(maintainer_id: str) -> None:
     log.info("Maintainer %s result: %s %s", maintainer_id, status, detail)
 
 
+_WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")  # standard cron order: 0 = Sunday
+
+
+def _weekday_number(text: str) -> int:
+    text = text.lower()
+    if text in _WEEKDAYS:
+        return _WEEKDAYS.index(text)
+    if text.isdigit() and int(text) <= 7:
+        return int(text)
+    raise ValueError(f"invalid weekday '{text}'")
+
+
+def _weekdays(field: str) -> str:
+    """Translate a standard cron weekday field into day names for APScheduler.
+
+    APScheduler counts 0 as Monday, so numbers must never be passed through.
+    """
+    if field == "*":
+        return "*"
+    days: set[int] = set()
+    for part in field.split(","):
+        span, slash, step_text = part.partition("/")
+        step = int(step_text) if slash else 1
+        if step < 1:
+            raise ValueError(f"invalid weekday step '{part}'")
+        if span == "*":
+            first, last = 0, 6
+        else:
+            low, dash, high = span.partition("-")
+            first = _weekday_number(low)
+            last = _weekday_number(high) if dash else (6 if slash else first)
+            if high.lower() == "sun" and first > 0:
+                last = 7  # "fri-sun" runs through to Sunday
+        if first > last:
+            raise ValueError(f"invalid weekday range '{part}'")
+        days.update(day % 7 for day in range(first, last + 1, step))
+    return ",".join(_WEEKDAYS[d] for d in sorted(days))
+
+
+def cron_trigger(cron_expr: str) -> CronTrigger:
+    """A 5-field cron expression, read the standard way, in Pacific time."""
+    parts = cron_expr.split()
+    if len(parts) != 5:
+        raise ValueError(f"expected 5 fields, got {len(parts)}")
+    minute, hour, day, month, day_of_week = parts
+    return CronTrigger(
+        minute=minute,
+        hour=hour,
+        day=day,
+        month=month,
+        day_of_week=_weekdays(day_of_week),
+        timezone="America/Los_Angeles",
+    )
+
+
 def next_run_at(order_id: str) -> datetime | None:
     """When the scheduler will next fire this order, or None if it has no live job."""
     job = get_scheduler().get_job(order_id)
@@ -116,18 +171,7 @@ def reload_schedules() -> None:
         if not cron_expr:
             continue
         try:
-            parts = cron_expr.split()
-            if len(parts) != 5:
-                raise ValueError(f"expected 5 fields, got {len(parts)}")
-            minute, hour, day, month, day_of_week = parts
-            trigger = CronTrigger(
-                minute=minute,
-                hour=hour,
-                day=day,
-                month=month,
-                day_of_week=day_of_week,
-                timezone="America/Los_Angeles",
-            )
+            trigger = cron_trigger(cron_expr)
             scheduler.add_job(
                 _fire_task,
                 trigger=trigger,
@@ -150,18 +194,7 @@ def reload_schedules() -> None:
         if not cron_expr:
             continue
         try:
-            parts = cron_expr.split()
-            if len(parts) != 5:
-                raise ValueError(f"expected 5 fields, got {len(parts)}")
-            minute, hour, day, month, day_of_week = parts
-            trigger = CronTrigger(
-                minute=minute,
-                hour=hour,
-                day=day,
-                month=month,
-                day_of_week=day_of_week,
-                timezone="America/Los_Angeles",
-            )
+            trigger = cron_trigger(cron_expr)
             scheduler.add_job(
                 _fire_maintainer,
                 trigger=trigger,
