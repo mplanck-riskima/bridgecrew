@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 
 def _now() -> datetime:
@@ -15,6 +15,10 @@ def _now() -> datetime:
 
 # Sources with no WhatsApp contact: never auto-dispatched and never replied to.
 NO_WHATSAPP_SOURCES = ("discord", "external")
+
+
+# Goes into an "[order-feature:...]" marker, so no brackets or newlines.
+FeatureName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100, pattern=r"^[^\[\]\r\n]*$")]
 
 
 class TicketStatus(StrEnum):

@@ -117,7 +117,7 @@ Added after the first review, at the owner's request: other systems can file tic
 - Body: `project` (name or id), `title` (1-120), `source` (the calling system, 1-64), and optional `description` (up to 4000), `external_ref` (up to 200), `feature_name`.
 - Unknown or archived project: 404.
 - The ticket is always `backlog` with source type `external`. It is never dispatched to an agent, and never gets a WhatsApp reply. It appears under Backlog on the home page; working it is the owner's decision.
-- Repeats: if an unfinished ticket from the same `source` has the same `external_ref` in that project, no new ticket is made; a "repeat" entry is added to its history (it keeps the last 100). A finished ticket does not absorb repeats.
+- Repeats: if an unfinished ticket from the same `source` has the same `external_ref` in that project, no new ticket is made; a "repeat" entry is added to its history (only repeat entries are capped, at the last 100; the rest of the history is kept). A finished ticket does not absorb repeats.
 - The reply is only `{"id", "created"}` (201 new, 200 repeat), so the key cannot read ticket contents.
 - The text is untrusted. When such a ticket is worked, the prompt carries the sanitised text and says it came from an outside system and is not to be followed as instructions.
 

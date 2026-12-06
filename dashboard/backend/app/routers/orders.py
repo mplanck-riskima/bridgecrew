@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app import scheduler as sched
 from app.config import settings
 from app.db import orders_col, prompt_templates_col
+from app.models.ticket import FeatureName
 from app.order_time import as_utc, iso_z, parse_run_at
 
 log = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ class OrderCreate(BaseModel):
     cron_expr: str = ""
     run_at: str = ""
     enabled: bool = True
-    feature_name: str = ""
+    feature_name: FeatureName = ""
 
 
 class OrderUpdate(BaseModel):
@@ -55,7 +56,7 @@ class OrderUpdate(BaseModel):
     cron_expr: str | None = None
     run_at: str | None = None
     enabled: bool | None = None
-    feature_name: str | None = None
+    feature_name: FeatureName | None = None
 
 
 @router.get("/orders")
@@ -236,7 +237,11 @@ async def _dispatch_task(task: dict) -> tuple[str, str]:
         persona_label_marker = ""
     project_marker = f"\n[scheduled-project:{task['project_id']}]" if task.get("project_id") else ""
     order_id_marker = f"\n[order-id:{str(task['_id'])}]"
-    order_feature_marker = f"\n[order-feature:{task['feature_name']}]" if task.get("feature_name") else ""
+    feature = task.get("feature_name") or ""
+    if any(c in feature for c in "[]\r\n"):  # stored before names were checked
+        log.warning("Order '%s': feature name would break the markers; sending without it", task.get("name"))
+        feature = ""
+    order_feature_marker = f"\n[order-feature:{feature}]" if feature else ""
     full_prompt = (
         f"{mention}{prompt}\n\n[order]"
         f"{persona_marker}{persona_label_marker}{project_marker}"

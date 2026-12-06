@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
 from app import db, reply_limits, scheduler as sched, tickets as store
-from app.models.ticket import NO_WHATSAPP_SOURCES, TicketStatus
+from app.models.ticket import NO_WHATSAPP_SOURCES, FeatureName, TicketStatus
 from app.order_time import iso_z, parse_run_at
 from app.routers import orders as orders_router
 from app.routers.orders import _dispatch_to_discord
@@ -28,8 +28,6 @@ ReplyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 
 TicketTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 TicketDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)]
-# Goes into an "[order-feature:...]" marker, so no brackets or newlines.
-FeatureName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100, pattern=r"^[^\[\]\r\n]*$")]
 NO_WA_CONTACT = "Discord-created tickets have no WhatsApp contact"
 
 router = APIRouter(tags=["tickets"])

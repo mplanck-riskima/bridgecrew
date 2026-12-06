@@ -61,7 +61,7 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
     head = (
         f"{mention}{what} from {clean_client_text(reporter.get('name'), 64) or 'unknown'} "
         f"({clean_client_text(reporter.get('phone'), 64) or 'unknown'}) via WhatsApp {ticket.get('source_type', 'dm')}.\n"
-        f"Ticket title: {clean_client_text(ticket.get('title'), 80)}\n\n"
+        f"Ticket title: {' '.join(clean_client_text(ticket.get('title'), 80).split())}\n\n"
         "Messages (oldest first):\n"
     )
     hint = "" if ticket.get("feature_name") else f"\n{FEATURE_HINT}"
