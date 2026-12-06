@@ -150,8 +150,19 @@ def _claim(msg: InboundMessage) -> bool:
 async def _handle(msg: InboundMessage) -> None:
     if not _claim(msg):
         return
-    # On failure the row stays processed=False and is re-claimed after CLAIM_TTL.
-    ticket_id = await _route(msg)
+    # On failure the row stays processed=False; release the claim so Meta's
+    # immediate retry reprocesses (the CLAIM_TTL remains the fallback).
+    try:
+        ticket_id = await _route(msg)
+    except Exception:
+        try:
+            db.whatsapp_messages_col().update_one(
+                {"wa_message_id": msg.wa_message_id, "processed": False},
+                {"$set": {"claimed_at": datetime(1970, 1, 1, tzinfo=UTC)}},
+            )
+        except Exception:
+            log.exception("Failed to release claim for WhatsApp message %s", msg.wa_message_id)
+        raise
     try:
         db.whatsapp_messages_col().update_one(
             {"wa_message_id": msg.wa_message_id}, {"$set": {"processed": True}}

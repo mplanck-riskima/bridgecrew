@@ -229,7 +229,6 @@ def test_handling_failure_returns_500_leaves_unprocessed_and_retry_creates_ticke
     assert row["processed"] is False
     assert mongo["tickets"].count_documents({}) == 0
     dispatch.assert_not_called()
-    _backdate(mongo, "wamid.1")
     assert _post(client, payload).status_code == 200
     assert mongo["tickets"].count_documents({}) == 1
     assert dispatch.call_count == 1
@@ -255,7 +254,6 @@ def test_batch_partial_failure_500_then_retry_completes_without_duplicates(clien
     with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=flaky):
         assert _post(client, payload).status_code == 500
     assert mongo["tickets"].count_documents({}) == 1
-    _backdate(mongo, "wamid.B")
     assert _post(client, payload).status_code == 200
     assert mongo["tickets"].count_documents({}) == 2
     assert mongo["tickets"].count_documents({"title": "alpha"}) == 1
@@ -275,14 +273,29 @@ def test_notice_failure_does_not_cause_500(client, mongo, dispatch):
 
 
 def test_duplicate_within_ttl_of_inflight_claim_is_skipped(client, mongo, dispatch):
+    from datetime import UTC, datetime
+
+    _map()
+    now = datetime.now(UTC)
+    # fresh unprocessed claim held by another in-flight delivery
+    mongo["whatsapp_messages"].insert_one(
+        {"wa_message_id": "wamid.1", "processed": False, "claimed_at": now, "stored_at": now}
+    )
+    assert _post(client, _payload([_msg()])).status_code == 200
+    assert mongo["tickets"].count_documents({}) == 0
+    assert mongo["whatsapp_messages"].find_one()["processed"] is False
+
+
+def test_failure_then_immediate_retry_creates_ticket_exactly_once(client, mongo, dispatch):
     _map()
     payload = _payload([_msg()])
     with patch("app.routers.whatsapp.tickets.create_ticket", side_effect=RuntimeError("down")):
         assert _post(client, payload).status_code == 500
-    # fresh unprocessed claim: another delivery is considered in flight
+    assert _post(client, payload).status_code == 200  # no backdating
+    assert mongo["tickets"].count_documents({}) == 1
+    assert dispatch.call_count == 1
     assert _post(client, payload).status_code == 200
-    assert mongo["tickets"].count_documents({}) == 0
-    assert mongo["whatsapp_messages"].find_one()["processed"] is False
+    assert mongo["tickets"].count_documents({}) == 1
 
 
 def test_processed_row_is_always_skipped_even_when_old(client, mongo, dispatch):
