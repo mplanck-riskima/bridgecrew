@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from bson import ObjectId
@@ -13,14 +13,23 @@ from pydantic import BaseModel
 from app import scheduler as sched
 from app.config import settings
 from app.db import orders_col, prompt_templates_col
+from app.order_time import as_utc, iso_z, parse_run_at
 
 log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["orders"])
 
 
+def is_one_off(order: dict) -> bool:
+    """True when the order runs once at ``run_at`` instead of on a cron schedule."""
+    return bool(order.get("run_at"))
+
+
 def _serialize(doc: dict) -> dict:
     doc["id"] = str(doc.pop("_id"))
+    doc["run_at"] = iso_z(doc.get("run_at"))
+    doc["completed_at"] = iso_z(doc.get("completed_at"))
+    doc.setdefault("cron_expr", "")
     return doc
 
 
@@ -30,7 +39,8 @@ class OrderCreate(BaseModel):
     prompt: str
     prompt_template_id: str = ""
     discord_channel_id: str = ""
-    cron_expr: str
+    cron_expr: str = ""
+    run_at: str = ""
     enabled: bool = True
     feature_name: str = ""
 
@@ -42,6 +52,7 @@ class OrderUpdate(BaseModel):
     prompt_template_id: str | None = None
     discord_channel_id: str | None = None
     cron_expr: str | None = None
+    run_at: str | None = None
     enabled: bool | None = None
     feature_name: str | None = None
 
@@ -52,44 +63,87 @@ def list_orders() -> list[dict]:
     return [_serialize(doc) for doc in orders_col().find()]
 
 
+def _parse_run_at_or_422(value: str) -> datetime:
+    try:
+        return parse_run_at(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 @router.post("/orders", status_code=201)
 async def create_order(body: OrderCreate) -> dict:
-    """Create a new scheduled order."""
+    """Create a new scheduled order (recurring via cron_expr, or one-time via run_at)."""
+    cron_expr = body.cron_expr.strip()
+    run_at_raw = body.run_at.strip()
+    if bool(cron_expr) == bool(run_at_raw):
+        raise HTTPException(status_code=422, detail="Provide exactly one of cron_expr or run_at")
+    run_at = None
+    if run_at_raw:
+        run_at = _parse_run_at_or_422(run_at_raw)
+        if run_at < datetime.now(UTC) - timedelta(seconds=60):
+            raise HTTPException(status_code=422, detail="run_at is in the past")
     doc = {
         "name": body.name,
         "project_id": body.project_id,
         "prompt": body.prompt,
         "prompt_template_id": body.prompt_template_id,
         "discord_channel_id": body.discord_channel_id,
-        "cron_expr": body.cron_expr,
+        "cron_expr": cron_expr,
+        "run_at": run_at,
+        "completed_at": None,
         "enabled": body.enabled,
         "feature_name": body.feature_name,
         "last_run": None,
         "last_status": "unknown",
     }
     result = orders_col().insert_one(doc)
-    doc["id"] = str(result.inserted_id)
-    doc.pop("_id", None)
+    doc["_id"] = result.inserted_id
     sched.reload_schedules()
-    return doc
+    return _serialize(doc)
 
 
 @router.put("/orders/{order_id}")
 async def update_order(order_id: str, body: OrderUpdate) -> dict:
-    """Update a scheduled order."""
+    """Update a scheduled order. Validated on the merged (existing + patch) document."""
     try:
         oid = ObjectId(order_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid order ID")
 
-    updates = body.model_dump(exclude_none=True)
-    if not updates:
+    patch = body.model_dump(exclude_none=True)
+    if not patch:
         raise HTTPException(status_code=400, detail="No fields to update")
 
-    result = orders_col().update_one({"_id": oid}, {"$set": updates})
-    if result.matched_count == 0:
+    existing = orders_col().find_one({"_id": oid})
+    if existing is None:
         raise HTTPException(status_code=404, detail="Order not found")
 
+    updates = dict(patch)
+    now = datetime.now(UTC)
+
+    new_run_at = None
+    if "run_at" in patch:
+        raw = patch["run_at"].strip()
+        if raw:
+            new_run_at = _parse_run_at_or_422(raw)
+            if new_run_at < now - timedelta(seconds=60):
+                raise HTTPException(status_code=422, detail="run_at is in the past")
+        updates["run_at"] = new_run_at
+    if "cron_expr" in patch:
+        updates["cron_expr"] = patch["cron_expr"].strip()
+
+    merged = {**existing, **updates}
+    if bool((merged.get("cron_expr") or "").strip()) == bool(merged.get("run_at")):
+        raise HTTPException(status_code=422, detail="Exactly one of cron_expr or run_at must be set")
+
+    if patch.get("enabled") is True and existing.get("completed_at"):
+        if new_run_at is None or new_run_at <= now:
+            raise HTTPException(status_code=422, detail="Order already completed: set a new run_at in the future to re-enable")
+        updates["completed_at"] = None
+        updates["last_status"] = "unknown"
+        updates["last_run"] = None
+
+    orders_col().update_one({"_id": oid}, {"$set": updates})
     doc = orders_col().find_one({"_id": oid})
     sched.reload_schedules()
     return _serialize(doc)
@@ -111,8 +165,22 @@ async def delete_order(order_id: str) -> None:
 async def _run_task(task: dict) -> tuple[str, str]:
     """Core dispatch logic shared by manual trigger and the scheduler.
 
+    A one-off order (``run_at``) is completed after any run, even when dispatch
+    failed or was skipped: disabled, ``completed_at`` set, ``last_status`` = status.
     Returns (status, detail).
     """
+    status, detail = await _dispatch_task(task)
+    if is_one_off(task):
+        now = datetime.now(UTC)
+        orders_col().update_one(
+            {"_id": task["_id"]},
+            {"$set": {"enabled": False, "completed_at": now, "last_run": now, "last_status": status}},
+        )
+    return status, detail
+
+
+async def _dispatch_task(task: dict) -> tuple[str, str]:
+    """Build the order prompt and post it to Discord. Returns (status, detail)."""
     prompt = task.get("prompt", "").strip()
     if not prompt:
         return "skipped", "no prompt configured"

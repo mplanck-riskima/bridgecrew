@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.cron import CronTrigger
 
 log = logging.getLogger(__name__)
@@ -66,6 +68,7 @@ def reload_schedules() -> None:
     Safe to call at any time — removes all existing jobs and re-adds from DB.
     """
     from app.db import orders_col
+    from app.order_time import as_utc
 
     scheduler = get_scheduler()
 
@@ -76,7 +79,28 @@ def reload_schedules() -> None:
     tasks = list(orders_col().find({"enabled": True}))
     for task in tasks:
         task_id = str(task["_id"])
-        cron_expr = task.get("cron_expr", "").strip()
+        run_at = as_utc(task.get("run_at"))
+        if run_at is not None:
+            if run_at < datetime.now(UTC) - timedelta(hours=1):
+                if task.get("last_run") is None:
+                    orders_col().update_one(
+                        {"_id": task["_id"]},
+                        {"$set": {"last_status": "missed", "enabled": False}},
+                    )
+                    log.warning("One-off order '%s' missed its run time %s", task.get("name"), run_at)
+                continue
+            scheduler.add_job(
+                _fire_task,
+                trigger=DateTrigger(run_date=run_at, timezone="UTC"),
+                args=[task_id],
+                id=task_id,
+                name=task.get("name", task_id),
+                replace_existing=True,
+                misfire_grace_time=3600,
+            )
+            log.info("Scheduled one-off '%s' at %s", task.get("name"), run_at)
+            continue
+        cron_expr = (task.get("cron_expr") or "").strip()
         if not cron_expr:
             continue
         try:
