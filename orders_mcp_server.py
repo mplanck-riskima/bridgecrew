@@ -94,5 +94,101 @@ def list_personas() -> list[dict]:
     return [{"id": t["id"], "name": t["name"]} for t in templates]
 
 
+# --- WhatsApp support tickets -------------------------------------------------
+
+def _api_with_body(method: str, path: str, **kwargs) -> dict:
+    """Like _api, but keeps the server's error body instead of raising.
+
+    Returns the response JSON plus ok=True, or
+    {"ok": False, "status_code": N, **error_body} on a non-2xx response.
+    """
+    try:
+        data = _api(method, path, **kwargs)
+    except httpx.HTTPStatusError as exc:
+        resp = exc.response
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            body = {"detail": body if body is not None else resp.text}
+        return {"ok": False, "status_code": resp.status_code, **body}
+    out = dict(data) if isinstance(data, dict) else {}
+    out["ok"] = True
+    return out
+
+
+@mcp.tool()
+def list_tickets(project_id: str = "", status: str = "") -> list[dict]:
+    """List WhatsApp support tickets, optionally filtered by project_id and/or status."""
+    params = {k: v for k, v in (("project_id", project_id), ("status", status)) if v}
+    return _api("get", "/api/tickets", params=params) or []
+
+
+@mcp.tool()
+def get_ticket(ticket_id: str) -> dict:
+    """Return one ticket with its messages, notes and reply drafts."""
+    return _api("get", f"/api/tickets/{ticket_id}")
+
+
+@mcp.tool()
+def update_ticket(ticket_id: str, status: str = "", note: str = "", related_order_id: str = "") -> dict:
+    """Update a ticket's status, add a note, or link a related order. Empty args are left unchanged.
+
+    Never invent fixes or promise timelines in notes meant for customers.
+    """
+    body = {k: v for k, v in (("status", status), ("note", note),
+                              ("related_order_id", related_order_id)) if v}
+    return _api("patch", f"/api/tickets/{ticket_id}", json=body)
+
+
+@mcp.tool()
+def reply_to_ticket(ticket_id: str, text: str) -> dict:
+    """Reply to the customer on a ticket via WhatsApp.
+
+    Group replies are NOT sent directly: they become drafts needing owner
+    approval. Surface the draft in the thread and only call approve_reply_draft
+    after the owner says so. Never invent fixes or promise timelines.
+    Returns {"ok": bool, ...}; on failure includes status_code and the server's
+    error body (409 = 24h window closed / not pending, 422 = invalid). If the
+    result has delivery_unknown: true the message MAY have been delivered: do
+    NOT retry, tell the owner to check WhatsApp.
+    """
+    return _api_with_body("post", f"/api/tickets/{ticket_id}/reply", json={"text": text})
+
+
+@mcp.tool()
+def approve_reply_draft(ticket_id: str, draft_id: str, text: str = "") -> dict:
+    """Approve (and send) a pending group reply draft, optionally with edited text.
+
+    Only call this after the owner has explicitly approved the draft in the
+    thread. Never invent fixes or promise timelines. If the result has
+    delivery_unknown: true do NOT retry; tell the owner to check WhatsApp.
+    """
+    body = {"text": text} if text else {}
+    return _api_with_body("post", f"/api/tickets/{ticket_id}/drafts/{draft_id}/approve", json=body)
+
+
+@mcp.tool()
+def reject_reply_draft(ticket_id: str, draft_id: str) -> dict:
+    """Reject a pending reply draft so it is not sent (use when the owner declines it)."""
+    return _api_with_body("post", f"/api/tickets/{ticket_id}/drafts/{draft_id}/reject")
+
+
+@mcp.tool()
+def list_whatsapp_channels() -> list[dict]:
+    """List WhatsApp channel mappings (external_id -> project and Discord channel)."""
+    return _api("get", "/api/whatsapp/channels") or []
+
+
+@mcp.tool()
+def map_whatsapp_channel(external_id: str, kind: str, project_id: str, discord_channel_id: str) -> dict:
+    """Map a WhatsApp chat/group (external_id; kind e.g. 'group' or 'direct') to a project and Discord channel."""
+    return _api("put", "/api/whatsapp/channels", json={
+        "external_id": external_id, "kind": kind,
+        "project_id": project_id, "discord_channel_id": discord_channel_id,
+    })
+
+
 if __name__ == "__main__":
     mcp.run()  # stdio transport
