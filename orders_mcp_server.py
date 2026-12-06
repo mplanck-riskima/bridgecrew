@@ -18,9 +18,9 @@ _API_URL = os.environ.get("BRIDGECREW_API_URL", "").rstrip("/")
 _API_KEY = os.environ.get("BRIDGECREW_API_KEY", "")
 
 
-def _api(method: str, path: str, **kwargs) -> Any:
+def _api(method: str, path: str, *, timeout: float = 10, **kwargs) -> Any:
     """Synchronous HTTP call to dashboard API. Raises on HTTP error."""
-    with httpx.Client(timeout=10) as c:
+    with httpx.Client(timeout=timeout) as c:
         resp = getattr(c, method)(
             f"{_API_URL}{path}",
             headers={"Authorization": f"Bearer {_API_KEY}", "Content-Type": "application/json"},
@@ -96,19 +96,25 @@ def list_personas() -> list[dict]:
 
 # --- WhatsApp support tickets -------------------------------------------------
 
+SEND_TIMEOUT = 35  # the backend's WhatsApp send can take up to ~30s
+
+
 def _api_with_body(method: str, path: str, *, sends: bool = True, **kwargs) -> dict:
     """Like _api, but keeps the server's error body instead of raising.
 
     Returns the response JSON plus ok=True, or
     {"ok": False, "status_code": N, **error_body} on a non-2xx response.
+    With sends=True, a network error/timeout, an unparseable 2xx, or any 5xx
+    whose body does not say delivery_unknown: false is reported as
+    delivery_unknown: True (the message may have gone out; never retry).
     """
+    unknown = "outcome unknown, do NOT retry, check WhatsApp"
     try:
         data = _api(method, path, **kwargs)
     except httpx.RequestError:
         if not sends:
             raise
-        return {"ok": False, "delivery_unknown": True,
-                "detail": "request failed/timed out; outcome unknown, do NOT retry, check WhatsApp"}
+        return {"ok": False, "delivery_unknown": True, "detail": f"request failed/timed out; {unknown}"}
     except httpx.HTTPStatusError as exc:
         resp = exc.response
         try:
@@ -117,7 +123,14 @@ def _api_with_body(method: str, path: str, *, sends: bool = True, **kwargs) -> d
             body = None
         if not isinstance(body, dict):
             body = {"detail": body if body is not None else resp.text}
-        return {**body, "ok": False, "status_code": resp.status_code}
+        result = {**body, "ok": False, "status_code": resp.status_code}
+        if sends and resp.status_code >= 500 and body.get("delivery_unknown") is not False:
+            result["delivery_unknown"] = True
+        return result
+    except ValueError:  # 2xx with a non-JSON body (e.g. a proxy page)
+        if not sends:
+            raise
+        return {"ok": False, "delivery_unknown": True, "detail": f"unparseable response; {unknown}"}
     return {**(data if isinstance(data, dict) else {}), "ok": True}
 
 
@@ -155,11 +168,12 @@ def reply_to_ticket(ticket_id: str, text: str) -> dict:
     Returns {"status": "sent"} for DMs or {"status": "pending", "draft_id": ...}
     for groups (plus ok=True); approve returns {"status": "sent"[, "recorded": false]}.
     On failure returns {"ok": False, ...}; on failure includes status_code and the server's
-    error body (409 = 24h window closed / not pending, 422 = invalid). If the
+    error body (409 = 24h window closed / not pending / draft expired, 422 =
+    invalid, 429 = rate limited: wait, do not loop). If the
     result has delivery_unknown: true the message MAY have been delivered: do
     NOT retry, tell the owner to check WhatsApp.
     """
-    return _api_with_body("post", f"/api/tickets/{ticket_id}/reply", json={"text": text})
+    return _api_with_body("post", f"/api/tickets/{ticket_id}/reply", json={"text": text}, timeout=SEND_TIMEOUT)
 
 
 @mcp.tool()
@@ -171,7 +185,9 @@ def approve_reply_draft(ticket_id: str, draft_id: str, text: str = "") -> dict:
     delivery_unknown: true do NOT retry; tell the owner to check WhatsApp.
     """
     body = {"text": text} if text else {}
-    return _api_with_body("post", f"/api/tickets/{ticket_id}/drafts/{draft_id}/approve", json=body)
+    return _api_with_body(
+        "post", f"/api/tickets/{ticket_id}/drafts/{draft_id}/approve", json=body, timeout=SEND_TIMEOUT
+    )
 
 
 @mcp.tool()

@@ -49,7 +49,7 @@ def test_update_ticket_all():
 def test_reply_success():
     with patch.object(m, "_api", return_value={"sent": True}) as a:
         r = m.reply_to_ticket("t1", "hi")
-    a.assert_called_once_with("post", "/api/tickets/t1/reply", json={"text": "hi"})
+    a.assert_called_once_with("post", "/api/tickets/t1/reply", json={"text": "hi"}, timeout=35)
     assert r == {"sent": True, "ok": True}
 
 
@@ -71,16 +71,16 @@ def test_error_non_json_body():
     err = httpx.HTTPStatusError("e", request=req, response=httpx.Response(500, text="oops", request=req))
     with patch.object(m, "_api", side_effect=err):
         r = m.approve_reply_draft("t1", "d1")
-    assert r == {"ok": False, "status_code": 500, "detail": "oops"}
+    assert r == {"ok": False, "status_code": 500, "detail": "oops", "delivery_unknown": True}
 
 
 def test_approve_without_and_with_text():
     with patch.object(m, "_api", return_value={}) as a:
         m.approve_reply_draft("t1", "d1")
-    a.assert_called_once_with("post", "/api/tickets/t1/drafts/d1/approve", json={})
+    a.assert_called_once_with("post", "/api/tickets/t1/drafts/d1/approve", json={}, timeout=35)
     with patch.object(m, "_api", return_value={}) as a:
         m.approve_reply_draft("t1", "d1", "edited")
-    a.assert_called_once_with("post", "/api/tickets/t1/drafts/d1/approve", json={"text": "edited"})
+    a.assert_called_once_with("post", "/api/tickets/t1/drafts/d1/approve", json={"text": "edited"}, timeout=35)
 
 
 def test_reject():
@@ -135,3 +135,75 @@ def test_server_body_cannot_overwrite_ok_status():
     with patch.object(m, "_api", side_effect=err):
         r = m.reply_to_ticket("t1", "hi")
     assert r["ok"] is False and r["status_code"] == 409
+
+
+# --- final review: proxy 5xx / non-JSON 2xx are delivery-unknown for sends -----
+
+
+@pytest.mark.parametrize("code", [500, 502, 503, 504])
+def test_send_5xx_without_flag_is_delivery_unknown(code):
+    req = httpx.Request("POST", "http://x")
+    err = httpx.HTTPStatusError("e", request=req, response=httpx.Response(code, text="<html>Bad Gateway</html>", request=req))
+    for fn in (lambda: m.reply_to_ticket("t1", "hi"), lambda: m.approve_reply_draft("t1", "d1")):
+        with patch.object(m, "_api", side_effect=err):
+            r = fn()
+        assert r["ok"] is False and r["status_code"] == code and r["delivery_unknown"] is True
+
+
+def test_send_5xx_json_without_flag_is_delivery_unknown():
+    with patch.object(m, "_api", side_effect=_status_error(500, detail="Internal Server Error")):
+        r = m.reply_to_ticket("t1", "hi")
+    assert r["delivery_unknown"] is True and r["detail"] == "Internal Server Error"
+
+
+def test_send_5xx_explicit_false_is_definite_failure():
+    with patch.object(m, "_api", side_effect=_status_error(502, detail="failed", delivery_unknown=False)):
+        r = m.approve_reply_draft("t1", "d1")
+    assert r == {"ok": False, "status_code": 502, "detail": "failed", "delivery_unknown": False}
+
+
+def test_send_4xx_not_marked_unknown():
+    with patch.object(m, "_api", side_effect=_status_error(429, detail="Rate limit")):
+        r = m.reply_to_ticket("t1", "hi")
+    assert "delivery_unknown" not in r and r["status_code"] == 429
+
+
+def test_reject_5xx_not_marked_unknown():
+    with patch.object(m, "_api", side_effect=_status_error(502, detail="x")):
+        r = m.reject_reply_draft("t1", "d1")
+    assert "delivery_unknown" not in r
+
+
+def _transport(monkeypatch, handler, seen):
+    real = httpx.Client
+
+    def client(**kw):
+        seen.append(kw.get("timeout"))
+        return real(transport=httpx.MockTransport(handler), **kw)
+
+    monkeypatch.setattr(m.httpx, "Client", client)
+
+
+def test_send_non_json_2xx_is_delivery_unknown(monkeypatch):
+    seen = []
+    _transport(monkeypatch, lambda req: httpx.Response(200, text="<html>ok</html>"), seen)
+    r = m.reply_to_ticket("t1", "hi")
+    assert r["ok"] is False and r["delivery_unknown"] is True and "do NOT retry" in r["detail"]
+    r = m.approve_reply_draft("t1", "d1")
+    assert r["ok"] is False and r["delivery_unknown"] is True
+
+
+def test_reject_non_json_2xx_raises(monkeypatch):
+    _transport(monkeypatch, lambda req: httpx.Response(200, text="nope"), [])
+    with pytest.raises(ValueError):
+        m.reject_reply_draft("t1", "d1")
+
+
+def test_send_tools_use_35s_timeout_others_10s(monkeypatch):
+    seen = []
+    _transport(monkeypatch, lambda req: httpx.Response(200, json={"status": "sent"}), seen)
+    m.reply_to_ticket("t1", "hi")
+    m.approve_reply_draft("t1", "d1")
+    m.reject_reply_draft("t1", "d1")
+    m.get_ticket("t1")
+    assert seen == [35, 35, 10, 10]
