@@ -176,6 +176,39 @@ def test_resolve_work_channel_newest_mapping(mongo):
     assert t.resolve_work_channel(d) == "second"
 
 
+def _project(mongo, project_id="p1", channel="proj"):
+    mongo["projects"].insert_one({"project_id": project_id, "name": project_id, "discord_channel_id": channel})
+
+
+def test_discord_ticket_prefers_project_channel_over_stored(mongo):
+    _project(mongo)
+    d = _discord(channel="stale")
+    assert t.resolve_work_channel(d) == "proj"
+    assert t.resolve_work_channel(d, "over") == "over"
+
+
+def test_discord_ticket_falls_back_to_stored_when_project_has_none(mongo):
+    _project(mongo, channel="")
+    assert t.resolve_work_channel(_discord(channel="stored")) == "stored"
+    mongo["projects"].insert_one({"project_id": "p2", "name": "p2"})  # field absent
+    assert t.resolve_work_channel(_discord(project="p2", channel="stored2")) == "stored2"
+
+
+def test_whatsapp_mapping_beats_project_channel(mongo):
+    _project(mongo)
+    t.upsert_channel("g1", "group", "p1", "wa-chan")
+    w = _wa(source_id="g1")
+    assert t.resolve_work_channel(w) == "wa-chan"
+    # a channel stored on the ticket still beats both
+    assert t.resolve_work_channel({**w, "discord_channel_id": "own"}) == "own"
+
+
+def test_whatsapp_unmapped_uses_project_channel(mongo):
+    _project(mongo)
+    t.upsert_channel("other", "group", "p1", "other-chan")  # newer project mapping must not win
+    assert t.resolve_work_channel(_wa(source_id="unmapped")) == "proj"
+
+
 # --- /work immediate ------------------------------------------------------------
 
 def test_work_immediate_dispatches_and_links(client, mongo, dispatch):
@@ -529,13 +562,33 @@ def test_patch_done_supersedes_pending_work_order(client, mongo, dispatch, statu
     assert order_id not in _job_ids()
 
 
-def test_patch_non_done_status_keeps_pending_work_order(client, mongo, dispatch):
-    tid = str(_discord()["_id"])
-    order_id = _work(client, tid, run_at=_future_iso()).json()["order_id"]
-    assert client.patch(f"/api/tickets/{tid}", json={"status": "waiting_owner"}, headers=H).status_code == 200
+def _patch_with_pending_order(client, mongo, status):
     from bson import ObjectId
 
-    assert mongo["scheduled_tasks"].find_one({"_id": ObjectId(order_id)})["enabled"] is True
+    tid = str(_discord()["_id"])
+    order_id = _work(client, tid, run_at=_future_iso()).json()["order_id"]
+    before = mongo["scheduled_tasks"].find_one({"_id": ObjectId(order_id)})
+    assert before["enabled"] is True and before["ticket_id"] == tid
+    r = client.patch(f"/api/tickets/{tid}", json={"status": status}, headers=H)
+    assert r.status_code == 200, r.text
+    return order_id, mongo["scheduled_tasks"].find_one({"_id": ObjectId(order_id)})
+
+
+def test_patch_backlog_supersedes_pending_work_order(client, mongo, dispatch):
+    order_id, order = _patch_with_pending_order(client, mongo, "backlog")
+    assert order["enabled"] is False and order["last_status"] == "superseded"
+    assert order_id not in _job_ids()
+
+
+def test_patch_waiting_owner_supersedes_pending_work_order(client, mongo, dispatch):
+    order_id, order = _patch_with_pending_order(client, mongo, "waiting_owner")
+    assert order["enabled"] is False and order["last_status"] == "superseded"
+    assert order_id not in _job_ids()
+
+
+def test_patch_triaged_keeps_work_order(client, mongo, dispatch):
+    order_id, order = _patch_with_pending_order(client, mongo, "triaged")
+    assert order["enabled"] is True and order["last_status"] == "unknown"
     assert order_id in _job_ids()
 
 

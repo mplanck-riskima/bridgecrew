@@ -33,9 +33,20 @@ NO_WA_CONTACT = "Discord-created tickets have no WhatsApp contact"
 router = APIRouter(tags=["tickets"])
 
 
+def _utc_strings(value):
+    """Recursively render datetimes as ...Z strings (Mongo returns naive UTC)."""
+    if isinstance(value, datetime):
+        return iso_z(value)
+    if isinstance(value, dict):
+        return {k: _utc_strings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_utc_strings(v) for v in value]
+    return value
+
+
 def _serialize(doc: dict) -> dict:
     doc["id"] = str(doc.pop("_id"))
-    return doc
+    return _utc_strings(doc)
 
 
 class TicketPatch(BaseModel):
@@ -100,7 +111,7 @@ def patch_ticket(ticket_id: str, body: TicketPatch) -> dict:
     try:
         if body.status is not None:
             doc = store.set_status(ticket_id, body.status, body.note, body.related_order_id or "")
-            if doc.get("status") in _DONE_STATUSES and doc.get("related_order_id"):
+            if doc.get("status") in _CANCELS_WORK_STATUSES and doc.get("related_order_id"):
                 _supersede_quietly(str(doc["related_order_id"]), ticket_id)
             return _serialize(doc)
         if body.note or body.related_order_id:
@@ -117,6 +128,8 @@ class WorkBody(BaseModel):
 
 
 _DONE_STATUSES = (TicketStatus.RESOLVED.value, TicketStatus.CLOSED.value)
+# PATCHing to one of these cancels a not-yet-run work order (done, or parked).
+_CANCELS_WORK_STATUSES = _DONE_STATUSES + (TicketStatus.BACKLOG.value, TicketStatus.WAITING_OWNER.value)
 BUSY_DETAIL = "Ticket is already being worked (in_progress with an order); pass force=true to re-run"
 DONE_DETAIL = "Ticket is resolved/closed; reopen it before working it"
 

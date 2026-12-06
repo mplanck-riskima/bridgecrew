@@ -201,21 +201,34 @@ class TicketDone(Exception):
     """Ticket is resolved/closed; it cannot be worked."""
 
 
+def _project_channel(project_id: str) -> str:
+    if not project_id:
+        return ""
+    project = db.projects_col().find_one({"project_id": project_id}) or {}
+    return project.get("discord_channel_id") or ""
+
+
 def resolve_work_channel(ticket: dict, override: str = "") -> str | None:
     """Discord channel to post a work order to; first non-empty wins.
 
-    override -> ticket.discord_channel_id -> WhatsApp mapping for source_id
-    (non-discord tickets only) -> newest whatsapp_channels mapping for the
-    project -> newest ticket of the project with a discord_channel_id -> None.
+    Discord/dashboard tickets: override -> project's discord_channel_id (so a
+    recreated thread wins over a stale stored id) -> ticket.discord_channel_id.
+    WhatsApp tickets: override -> ticket.discord_channel_id -> mapping for
+    source_id -> project's discord_channel_id.
+    Both then: newest whatsapp_channels mapping for the project -> newest ticket
+    of the project with a discord_channel_id -> None.
     """
     if (override or "").strip():
         return override.strip()
-    if ticket.get("discord_channel_id"):
-        return ticket["discord_channel_id"]
-    if ticket.get("source_type") != "discord" and ticket.get("source_id"):
-        mapping = resolve_channel(ticket["source_id"])
-        if mapping and mapping.get("discord_channel_id"):
-            return mapping["discord_channel_id"]
+    if ticket.get("source_type") == "discord":
+        channel = _project_channel(ticket.get("project_id")) or ticket.get("discord_channel_id")
+    else:
+        channel = ticket.get("discord_channel_id")
+        if not channel and ticket.get("source_id"):
+            channel = (resolve_channel(ticket["source_id"]) or {}).get("discord_channel_id")
+        channel = channel or _project_channel(ticket.get("project_id"))
+    if channel:
+        return channel
     project_id = ticket.get("project_id")
     if not project_id:
         return None

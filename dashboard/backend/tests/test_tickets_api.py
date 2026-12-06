@@ -96,3 +96,24 @@ def test_list_tickets_sorted_by_updated_at_desc(client, mongo):
     ids = [x["id"] for x in client.get("/api/tickets", headers=H).json()]
     assert ids[0] == str(a["_id"])
     assert set(ids) == {str(a["_id"]), str(b["_id"]), str(c["_id"])}
+
+
+def test_ticket_response_datetimes_end_with_z(client):
+    at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    a = t.create_ticket("p", "T", "b", "+1", "B", "group", "s", "w1", at)
+    tid = str(a["_id"])
+    t.create_draft(tid, "draft")
+    one = client.get(f"/api/tickets/{tid}", headers=H).json()
+    (listed,) = client.get("/api/tickets", headers=H).json()
+    patched = client.patch(f"/api/tickets/{tid}", json={"note": "n"}, headers=H).json()
+    for body in (one, listed, patched):
+        for value in (
+            body["created_at"],
+            body["updated_at"],
+            body["last_inbound_at"],
+            body["history"][0]["at"],
+            body["reply_drafts"][0]["created_at"],
+        ):
+            assert value.endswith("Z"), value
+        assert body["created_at"] == "2026-01-02T03:04:05Z"
+        assert body["history"][0]["at"] == "2026-01-02T03:04:05Z"
