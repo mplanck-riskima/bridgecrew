@@ -354,6 +354,12 @@ class ClaudeRunner:
                     info = data.get("rate_limit_info", {})
                     rtype = info.get("rateLimitType")
                     resets_at = info.get("resetsAt")
+                    if rtype:
+                        try:
+                            from core.usage_tracker import record_rate_limit_event
+                            record_rate_limit_event(info)
+                        except Exception:
+                            pass
                     if rtype and resets_at:
                         rate_limits[rtype] = {
                             "resets_at": resets_at,

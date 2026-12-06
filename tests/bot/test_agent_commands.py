@@ -48,6 +48,7 @@ def env(fake_bot, monkeypatch):
     monkeypatch.setattr(status_mod, "get_usage_summary", lambda: _usage())
     monkeypatch.setattr(status_mod, "fmt_time_until", lambda x: "soon")
     monkeypatch.setattr(status_mod, "get_rate_limits", lambda: status_mod.RateLimits())
+    monkeypatch.setattr(status_mod, "probe_rate_limits", lambda: __import__("asyncio").sleep(0, False))
     cog = StatusCog(bot)
     return type("E", (), dict(bot=bot, project=project, project_dir=project_dir, tmp_path=tmp_path,
                               prompt_cog=prompt_cog, cog=cog))

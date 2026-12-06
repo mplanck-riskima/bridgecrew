@@ -5,7 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from discord_cogs import captains_only
-from core.usage_tracker import get_usage_summary, get_rate_limits, RateLimits, fmt_tokens, fmt_time_until
+from core.usage_tracker import get_usage_summary, get_rate_limits, probe_rate_limits, rate_limits_stale, RateLimits, fmt_reset, fmt_time_until  # noqa: F401
 
 _MODELS: list[tuple[str, str]] = [
     ("claude-fable-5-2", "Claude Fable 5.2"),
@@ -19,29 +19,29 @@ async def _fetch_models() -> list[tuple[str, str]]:
     return _MODELS
 
 
-def _pct_str(pct: float | None) -> str:
-    if pct is None:
-        return ""
-    return f" ({pct:.0f}%)"
+async def _current_rate_limits() -> RateLimits:
+    """Passive data if fresh; otherwise probe the CLI once and re-read."""
+    rl = get_rate_limits()
+    if rate_limits_stale(rl):
+        if await probe_rate_limits():
+            rl = get_rate_limits()
+    return rl
 
 
 def _build_usage_lines(usage, rl: RateLimits) -> list[str]:
     """Return Claude Usage lines with real quota % from rate limits."""
-    lines = ["**Claude Usage:**"]
+    lines = ["**Claude Quota:**"]
+    for label, pct, resets in [
+        ("5-hour", rl.five_hour_pct, rl.five_hour_resets_at),
+        ("7-day", rl.seven_day_pct, rl.seven_day_resets_at),
+        ("7-day Sonnet", rl.sonnet_pct, rl.sonnet_resets_at),
+    ]:
+        pct_s = f"**{pct:.0f}%** used" if pct is not None else "n/a"
+        reset_s = f" · resets {fmt_reset(resets)}" if resets else ""
+        lines.append(f"- {label}: {pct_s}{reset_s}")
     lines.append(
-        f"- 5h: {fmt_tokens(usage.five_hour.output_tokens)} out / {fmt_tokens(usage.five_hour.input_tokens)} in"
-        f" · ~${usage.five_hour.cost_usd:.2f}{_pct_str(rl.five_hour_pct)}"
-        f" · {usage.five_hour.request_count} req"
-    )
-    lines.append(
-        f"- Today: {fmt_tokens(usage.today.output_tokens)} out / {fmt_tokens(usage.today.input_tokens)} in"
-        f" · ~${usage.today.cost_usd:.2f} · {usage.today.request_count} req"
-        f" · resets {fmt_time_until(usage.daily_resets_at)}"
-    )
-    lines.append(
-        f"- 7D: {fmt_tokens(usage.seven_day.output_tokens)} out / {fmt_tokens(usage.seven_day.input_tokens)} in"
-        f" · ~${usage.seven_day.cost_usd:.2f}{_pct_str(rl.seven_day_pct)}"
-        f" · {usage.seven_day.request_count} req"
+        f"- _Local est.: 5h ~${usage.five_hour.cost_usd:.2f} ({usage.five_hour.request_count} req)"
+        f" · 7d ~${usage.seven_day.cost_usd:.2f} ({usage.seven_day.request_count} req)_"
     )
     return lines
 
@@ -162,7 +162,7 @@ class StatusCog(commands.Cog):
                 lines.append(f"- Last prompt: \"{last['prompt_summary'][:80]}\" by {last['user']}")
 
             usage = await asyncio.to_thread(get_usage_summary)
-            rl = get_rate_limits()
+            rl = await _current_rate_limits()
             lines.append("")
             lines.extend(_build_usage_lines(usage, rl))
 
@@ -224,7 +224,7 @@ class StatusCog(commands.Cog):
                 lines.extend(idle_lines)
 
             usage = await asyncio.to_thread(get_usage_summary)
-            rl = get_rate_limits()
+            rl = await _current_rate_limits()
             lines.append("")
             lines.extend(_build_usage_lines(usage, rl))
 

@@ -986,7 +986,13 @@ class ClaudePromptCog(commands.Cog):
                                 from pathlib import Path as _Path
                                 _sf = _Path.home() / ".claude" / "state" / "rate_limits.json"
                                 _sf.parent.mkdir(parents=True, exist_ok=True)
-                                _sf.write_text(_json.dumps(rl_state))
+                                try:
+                                    _old = _json.loads(_sf.read_text(encoding="utf-8"))
+                                except Exception:
+                                    _old = {}
+                                for _k, _v in rl_state.items():
+                                    _old.setdefault(_k, {}).update(_v)
+                                _sf.write_text(_json.dumps(_old))
                         except Exception:
                             pass
 

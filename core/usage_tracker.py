@@ -1,6 +1,7 @@
 """Scans ~/.claude/projects/**/*.jsonl to compute daily and weekly token usage."""
 import json
 import logging
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -209,19 +210,184 @@ def get_usage_summary(claude_dir: Path | None = None) -> UsageSummary:
 class RateLimits:
     five_hour_pct: float | None = None
     seven_day_pct: float | None = None
+    sonnet_pct: float | None = None
+    five_hour_resets_at: datetime | None = None
+    seven_day_resets_at: datetime | None = None
+    sonnet_resets_at: datetime | None = None
+    # When the newest contributing reading was captured (UTC); None if no data.
+    as_of: datetime | None = None
+
+
+_WINDOWS = ("five_hour", "seven_day", "seven_day_sonnet")
+_STALE_AFTER_S = 300   # passive data older than this triggers a live probe
+_PROBE_TTL_S = 60      # never probe more often than this
+_last_probe: float = 0.0
+
+
+def _events_file(claude_home: Path | None = None) -> Path:
+    return (claude_home or Path.home() / ".claude") / "state" / "rate_limit_events.json"
+
+
+def record_rate_limit_event(info: dict, claude_home: Path | None = None) -> None:
+    """Persist the latest rate_limit_event per rateLimitType for /status."""
+    rtype = info.get("rateLimitType")
+    if not rtype:
+        return
+    f = _events_file(claude_home)
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    data[rtype] = {**info, "_recordedAt": time.time()}
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _to_dt(ts) -> datetime | None:
+    """Epoch (s or ms) -> aware UTC datetime. A reset already in the past is None."""
+    try:
+        ts = float(ts)
+        if ts > 1e11:  # milliseconds
+            ts /= 1000
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return dt if dt > datetime.now(timezone.utc) else None  # stale reset = unknown
+
+
+def _frac_pct(u) -> float | None:
+    """utilization is a 0-1 fraction."""
+    if isinstance(u, (int, float)) and not isinstance(u, bool):
+        return u * 100
+    return None
+
+
+def _event_candidates(info: dict) -> dict[str, tuple[float, datetime]]:
+    """window -> (pct, resets_at) readings contained in one rate_limit_event.
+
+    Current CLIs nest per-window data under ``unifiedWindows``; older shapes put
+    ``utilization`` or tokensLimit/tokensRemaining at the top level.
+    """
+    out: dict[str, tuple[float, datetime]] = {}
+    for key, w in (info.get("unifiedWindows") or {}).items():
+        if key in _WINDOWS and isinstance(w, dict):
+            pct, reset = _frac_pct(w.get("utilization")), _to_dt(w.get("resetsAt"))
+            if pct is not None and reset is not None:
+                out[key] = (pct, reset)
+    rtype = info.get("rateLimitType")
+    if rtype in _WINDOWS and rtype not in out:
+        pct = _frac_pct(info.get("utilization"))
+        limit, rem = info.get("tokensLimit"), info.get("tokensRemaining")
+        if pct is None and limit and rem is not None:
+            pct = (limit - rem) / limit * 100
+        reset = _to_dt(info.get("resetsAt"))
+        if pct is not None and reset is not None:
+            out[rtype] = (pct, reset)
+    return out
 
 
 def get_rate_limits(claude_home: Path | None = None) -> RateLimits:
-    """Read real quota percentages written by statusline.sh after each CLI response."""
-    state_file = (claude_home or Path.home() / ".claude") / "state" / "rate_limits.json"
+    """Real quota percentages + reset times, newest valid reading per window.
+
+    Sources: statusline.sh's rate_limits.json (5h/7d) and rate_limit_events.json
+    (CLI rate_limit_event lines). A reading whose window has already reset is
+    discarded (its percentage no longer applies).
+    """
+    base = claude_home or Path.home() / ".claude"
+    best: dict[str, tuple[float, float, datetime, float]] = {}  # win -> (recorded, pct, reset, ...)
+
+    def offer(win, pct, reset, recorded):
+        if win not in best or recorded > best[win][0]:
+            best[win] = (recorded, pct, reset, recorded)
+
+    rl_file = base / "state" / "rate_limits.json"
     try:
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-        return RateLimits(
-            five_hour_pct=data.get("five_hour", {}).get("used_percentage"),
-            seven_day_pct=data.get("seven_day", {}).get("used_percentage"),
-        )
+        data = json.loads(rl_file.read_text(encoding="utf-8"))
+        mtime = rl_file.stat().st_mtime
+        for key in ("five_hour", "seven_day"):
+            w = data.get(key) or {}
+            pct, reset = w.get("used_percentage"), _to_dt(w.get("resets_at"))
+            if isinstance(pct, (int, float)) and reset is not None:
+                offer(key, float(pct), reset, mtime)
     except Exception:
-        return RateLimits()
+        pass
+    try:
+        ev = json.loads(_events_file(claude_home).read_text(encoding="utf-8"))
+    except Exception:
+        ev = {}
+    for info in ev.values():
+        if not isinstance(info, dict):
+            continue
+        recorded = float(info.get("_recordedAt") or 0)
+        for win, (pct, reset) in _event_candidates(info).items():
+            offer(win, pct, reset, recorded)
+
+    rl = RateLimits()
+    for win, pct_attr, reset_attr in [
+        ("five_hour", "five_hour_pct", "five_hour_resets_at"),
+        ("seven_day", "seven_day_pct", "seven_day_resets_at"),
+        ("seven_day_sonnet", "sonnet_pct", "sonnet_resets_at"),
+    ]:
+        if win in best:
+            setattr(rl, pct_attr, best[win][1])
+            setattr(rl, reset_attr, best[win][2])
+    recs = [v[0] for v in best.values() if v[0] > 0]
+    if recs:
+        rl.as_of = datetime.fromtimestamp(max(recs), tz=timezone.utc)
+    return rl
+
+
+def rate_limits_stale(rl: RateLimits) -> bool:
+    """True if any window is missing/unknown or the data is older than the threshold."""
+    if rl.as_of is None or rl.five_hour_pct is None or rl.seven_day_pct is None:
+        return True
+    return (datetime.now(timezone.utc) - rl.as_of).total_seconds() > _STALE_AFTER_S
+
+
+async def probe_rate_limits(claude_home: Path | None = None, timeout: float = 45.0) -> bool:
+    """Make a minimal Claude CLI call to capture a fresh rate_limit_event.
+
+    Throttled to one probe per _PROBE_TTL_S. Returns True if an event was recorded.
+    """
+    global _last_probe
+    now = time.monotonic()
+    if _last_probe and now - _last_probe < _PROBE_TTL_S:
+        return False
+    _last_probe = now
+    import asyncio, tempfile
+    cmd = ["claude", "-p", "ok", "--model", "haiku", "--verbose",
+           "--output-format", "stream-json", "--no-session-persistence", "--tools", ""]
+    got = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="bc-probe-") as tmp:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, cwd=tmp, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                return False
+        for line in out.decode("utf-8", "replace").splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("type") == "rate_limit_event":
+                record_rate_limit_event(d.get("rate_limit_info") or {}, claude_home)
+                got = True
+    except Exception:
+        log.warning("rate-limit probe failed", exc_info=True)
+    return got
+
+
+def fmt_reset(dt: datetime | None) -> str:
+    """e.g. 'Sat Dec 5, 3:10 PM (in 2.1h)' in local time; '' if unknown."""
+    if dt is None:
+        return ""
+    local = dt.astimezone()
+    return f"{local.strftime('%a %b %d, %I:%M %p').replace(' 0', ' ')} ({fmt_time_until(dt)})"
 
 
 def fmt_tokens(n: int) -> str:
