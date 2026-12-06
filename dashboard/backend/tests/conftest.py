@@ -41,3 +41,13 @@ def mongo(monkeypatch):
     monkeypatch.setattr(db, "whatsapp_channels_col", whatsapp_channels_col)
     monkeypatch.setattr(db, "whatsapp_messages_col", whatsapp_messages_col)
     return database
+
+
+@pytest.fixture(autouse=True)
+def _reset_reply_limits():
+    """Reply rate-limit windows are process-global; isolate every test."""
+    from app import reply_limits
+
+    reply_limits.reset()
+    yield
+    reply_limits.reset()

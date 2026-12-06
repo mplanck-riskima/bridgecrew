@@ -230,7 +230,7 @@ def test_definite_not_sent_returns_to_pending_and_retry_works(client, send, disc
     for err in (WhatsAppSendError(0, "ConnectError"), WhatsAppSendError(400, "bad")):
         send.side_effect = err
         r = _approve(client, tk["_id"], d)
-        assert r.status_code == 502 and "delivery_unknown" not in r.json()
+        assert r.status_code == 502 and r.json()["delivery_unknown"] is False
         assert _status(tk["_id"]) == "pending"
     send.side_effect = None
     assert _approve(client, tk["_id"], d).status_code == 200
@@ -290,3 +290,130 @@ def test_echoes_suppress_mentions(client, send, discord):
     assert discord.await_args.kwargs.get("suppress_mentions") is True
     _approve(client, g["_id"], d)
     assert discord.await_args.kwargs.get("suppress_mentions") is True
+
+
+def test_definite_dm_failure_body_says_delivery_known(client, send, discord):
+    send.side_effect = WhatsAppSendError(400, "bad")
+    tk = _dm()
+    r = client.post(f"/api/tickets/{tk['_id']}/reply", json={"text": "hi"}, headers=H)
+    assert r.status_code == 502 and r.json()["delivery_unknown"] is False
+
+
+# --- final review: rate limits -----------------------------------------------
+
+from app import reply_limits  # noqa: E402
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(reply_limits, "_now", lambda: now[0])
+    return now
+
+
+def _reply(client, tid, text="hi"):
+    return client.post(f"/api/tickets/{tid}/reply", json={"text": text}, headers=H)
+
+
+def test_per_ticket_send_limit_429_then_window_slides(client, send, discord, clock):
+    tk = _dm()
+    for _ in range(5):
+        assert _reply(client, tk["_id"]).status_code == 200
+    r = _reply(client, tk["_id"])
+    assert r.status_code == 429 and "limit" in r.json()["detail"].lower()
+    assert send.await_count == 5
+    other = t.create_ticket("p", "T", "b", "1555", "Bob", "dm", "1555", "w9", datetime.now(UTC))
+    assert _reply(client, other["_id"]).status_code == 200  # other ticket unaffected
+    clock[0] += 601
+    assert _reply(client, tk["_id"]).status_code == 200
+
+
+def test_unknown_and_failed_outcomes_count_toward_limit(client, send, discord, clock):
+    tk = _dm()
+    send.side_effect = WhatsAppSendError(0, "ReadTimeout", delivery_unknown=True)
+    for _ in range(3):
+        assert _reply(client, tk["_id"]).status_code == 502
+    send.side_effect = WhatsAppSendError(400, "bad")
+    for _ in range(2):
+        assert _reply(client, tk["_id"]).status_code == 502
+    send.side_effect = None
+    assert _reply(client, tk["_id"]).status_code == 429
+    assert send.await_count == 5
+
+
+def test_closed_window_409_does_not_count(client, send, discord, clock):
+    tk = _dm(datetime.now(UTC) - timedelta(hours=25))
+    for _ in range(7):
+        assert _reply(client, tk["_id"]).status_code == 409
+
+
+def test_global_send_limit_across_reply_and_approve(client, send, discord, clock, monkeypatch):
+    monkeypatch.setattr(reply_limits, "GLOBAL_SENDS", (3, 60))
+    a = _dm()
+    b = t.create_ticket("p", "T", "b", "1555", "Bob", "dm", "1555", "w9", datetime.now(UTC))
+    g = _grp()
+    d = _draft(client, g["_id"])
+    assert _reply(client, a["_id"]).status_code == 200
+    assert _reply(client, b["_id"]).status_code == 200
+    assert _approve(client, g["_id"], d).status_code == 200
+    d2 = _draft(client, g["_id"])
+    r = _approve(client, g["_id"], d2)
+    assert r.status_code == 429
+    assert _status_of(g["_id"], d2) == "pending"  # not claimed
+    assert _reply(client, a["_id"]).status_code == 429
+    assert send.await_count == 3
+    clock[0] += 61
+    assert _approve(client, g["_id"], d2).status_code == 200
+
+
+def _status_of(tid, draft_id):
+    return next(x["status"] for x in t.get_ticket(str(tid))["reply_drafts"] if x["id"] == draft_id)
+
+
+def test_draft_creation_limit(client, send, discord, clock):
+    g = _grp()
+    for _ in range(10):
+        _draft(client, g["_id"])
+    r = _reply(client, g["_id"])
+    assert r.status_code == 429
+    assert len(t.get_ticket(str(g["_id"]))["reply_drafts"]) == 10
+    clock[0] += 601
+    _draft(client, g["_id"])
+
+
+def test_reject_not_rate_limited(client, send, discord, clock, monkeypatch):
+    monkeypatch.setattr(reply_limits, "TICKET_SENDS", (1, 600))
+    g = _grp()
+    d1, d2, d3 = (_draft(client, g["_id"]) for _ in range(3))
+    assert _approve(client, g["_id"], d1).status_code == 200
+    assert _approve(client, g["_id"], d2).status_code == 429
+    assert client.post(f"/api/tickets/{g['_id']}/drafts/{d2}/reject", headers=H).status_code == 200
+    assert client.post(f"/api/tickets/{g['_id']}/drafts/{d3}/reject", headers=H).status_code == 200
+
+
+# --- final review: draft expiry ----------------------------------------------
+
+
+def _age_draft(mongo, tid, draft_id, when):
+    mongo["tickets"].update_one(
+        {"_id": tid, "reply_drafts.id": draft_id}, {"$set": {"reply_drafts.$.created_at": when}}
+    )
+
+
+@pytest.mark.parametrize("naive", [False, True])
+def test_approve_expired_draft_409_no_state_change(client, send, discord, mongo, naive):
+    g = _grp()
+    d = _draft(client, g["_id"])
+    when = datetime.now(UTC) - timedelta(hours=49)
+    _age_draft(mongo, g["_id"], d, when.replace(tzinfo=None) if naive else when)
+    r = _approve(client, g["_id"], d)
+    assert r.status_code == 409 and "expired" in r.json()["detail"] and "new reply" in r.json()["detail"]
+    send.assert_not_awaited()
+    assert _status_of(g["_id"], d) == "pending"
+
+
+def test_approve_draft_just_under_ttl_ok(client, send, discord, mongo):
+    g = _grp()
+    d = _draft(client, g["_id"])
+    _age_draft(mongo, g["_id"], d, datetime.now(UTC) - timedelta(hours=47))
+    assert _approve(client, g["_id"], d).status_code == 200

@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
-from app import db, tickets as store
+from app import db, reply_limits, tickets as store
 from app.models.ticket import TicketStatus
 from app.routers.orders import _dispatch_to_discord
 from app.ticket_dispatch import clean_client_text
@@ -19,6 +19,7 @@ from app.whatsapp import WhatsAppSendError, send_text
 log = logging.getLogger(__name__)
 
 REPLY_WINDOW = timedelta(hours=24)
+DRAFT_TTL = timedelta(hours=48)
 ECHO_LIMIT = 1900
 ReplyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
@@ -130,7 +131,14 @@ def _send_failed(exc: WhatsAppSendError) -> JSONResponse:
                 "delivery_unknown": True,
             },
         )
-    return JSONResponse(status_code=502, content={"detail": f"WhatsApp send failed (status {exc.status})"})
+    return JSONResponse(
+        status_code=502,
+        content={"detail": f"WhatsApp send failed (status {exc.status})", "delivery_unknown": False},
+    )
+
+
+def _limited(exc: reply_limits.RateLimited) -> HTTPException:
+    return HTTPException(status_code=429, detail=str(exc))
 
 
 def _best_effort(what: str, ticket_id: str, fn, *args) -> bool:
@@ -150,7 +158,12 @@ async def reply_to_ticket(ticket_id: str, body: ReplyBody):
         raise HTTPException(status_code=404, detail="Ticket not found")
     text = body.text
     if ticket.get("source_type") == "group":
+        try:
+            reply_limits.check_draft(ticket_id)
+        except reply_limits.RateLimited as exc:
+            raise _limited(exc)
         draft = store.create_draft(ticket_id, text)
+        reply_limits.record_draft(ticket_id)
         content = (
             f"📝 Draft reply for ticket {ticket['_id']} (draft {draft['id']}): "
             f"{clean_client_text(text)}\nReply here to approve, edit or reject."
@@ -165,6 +178,10 @@ async def reply_to_ticket(ticket_id: str, body: ReplyBody):
             detail="24-hour reply window has closed; the client has not messaged in the last 24 hours",
         )
     try:
+        reply_limits.check_send(ticket_id)
+    except reply_limits.RateLimited as exc:
+        raise _limited(exc)
+    try:
         await send_text(to=ticket["source_id"], text=text, is_group=False)
     except WhatsAppSendError as exc:
         if exc.delivery_unknown:
@@ -173,6 +190,8 @@ async def reply_to_ticket(ticket_id: str, body: ReplyBody):
     except BaseException:
         _best_effort("reply_unknown history write", ticket_id, store.add_reply_unknown, ticket_id, text)
         raise
+    finally:
+        reply_limits.record_send(ticket_id)  # any attempted send counts, whatever the outcome
     recorded = _best_effort("reply history write", ticket_id, store.add_reply, ticket_id, text)
     await _echo(ticket, _sent_echo(ticket, text))
     return {"status": "sent"} if recorded else {"status": "sent", "recorded": False}
@@ -193,6 +212,16 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
         ticket = store.get_ticket(ticket_id)
         if ticket.get("source_type") != "group":
             raise HTTPException(status_code=409, detail="Only group drafts can be approved")
+        current = store._find_draft(ticket_id, draft_id)
+        created = current.get("created_at")
+        if current.get("status") == "pending" and created is not None and (
+            datetime.now(UTC) - store._aware(created) > DRAFT_TTL
+        ):
+            raise HTTPException(status_code=409, detail="draft expired, create a new reply")
+        try:
+            reply_limits.check_send(ticket_id)
+        except reply_limits.RateLimited as exc:
+            raise _limited(exc)
         draft = store.claim_draft(ticket_id, draft_id, edited)
     except (store.TicketNotFound, store.DraftNotFound):
         raise _not_found()
@@ -214,6 +243,8 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
         _best_effort("draft unknown mark", ticket_id, store.mark_draft_unknown, ticket_id, draft_id)
         _best_effort("reply_unknown history write", ticket_id, store.add_reply_unknown, ticket_id, text)
         raise
+    finally:
+        reply_limits.record_send(ticket_id)  # any attempted send counts, whatever the outcome
     recorded = _best_effort("draft finish", ticket_id, store.finish_draft, ticket_id, draft_id)
     await _echo(ticket, _sent_echo(ticket, text))
     return {"status": "sent"} if recorded else {"status": "sent", "recorded": False}
