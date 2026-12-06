@@ -4,6 +4,7 @@ import RequireAuth from "./components/RequireAuth";
 import Costs from "./pages/Costs";
 import Dashboard from "./pages/Dashboard";
 import Login from "./pages/Login";
+import OrderPage from "./pages/OrderPage";
 import ProjectDetail from "./pages/ProjectDetail";
 import Projects from "./pages/Projects";
 import Prompts from "./pages/Prompts";
@@ -26,6 +27,8 @@ export default function App() {
         <Route path="projects/:id" element={<ProjectDetail />} />
         <Route path="prompts" element={<Prompts />} />
         <Route path="orders" element={<Orders />} />
+        <Route path="orders/new" element={<OrderPage />} />
+        <Route path="orders/:id" element={<OrderPage />} />
         <Route path="tickets" element={<Tickets />} />
         <Route path="costs" element={<Costs />} />
       </Route>
