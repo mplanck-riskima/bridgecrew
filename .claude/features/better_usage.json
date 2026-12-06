@@ -1,0 +1,22 @@
+{
+  "name": "better-usage",
+  "status": "suspended",
+  "session_id": "168ded15-8ed7-4283-92ad-621e34398e32",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "168ded15-8ed7-4283-92ad-621e34398e32",
+      "session_start": "2026-12-05T21:05:07.064331+00:00",
+      "source": "rest",
+      "status": "suspended"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-12-05T21:05:07.064331+00:00",
+  "completed_at": null,
+  "total_cost_usd": 0.0,
+  "total_input_tokens": 0,
+  "total_output_tokens": 0,
+  "prompt_count": 0,
+  "suspended_at": "2026-12-05T21:06:07.826505+00:00"
+}

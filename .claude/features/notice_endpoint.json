@@ -1,0 +1,35 @@
+{
+  "name": "notice-endpoint",
+  "status": "suspended",
+  "session_id": "fd2320b3-2208-486a-9750-582c52ceaa4a",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "1788cfc8-29d6-40f6-ba4d-49fec32a641a",
+      "session_start": "2026-12-06T00:44:59.256438+00:00",
+      "source": "rest",
+      "status": "abandoned",
+      "abandoned_at": "2026-12-06T01:59:06.397255+00:00"
+    },
+    {
+      "session_id": "fd2320b3-2208-486a-9750-582c52ceaa4a",
+      "session_start": "2026-12-06T01:59:23.351201+00:00",
+      "source": "rest",
+      "status": "suspended"
+    }
+  ],
+  "milestones": [
+    {
+      "timestamp": "2026-12-06T01:58:52.594686+00:00",
+      "session_id": "1788cfc8-29d6-40f6-ba4d-49fec32a641a",
+      "text": "Built POST /api/notice on the dashboard backend (uncommitted). Lets external systems (first use: mom school site -> nms-helper thread) post to any Discord channel with a dedicated NOTICE_API_KEY, separate from BRIDGECREW_API_KEY (shared key and JWTs rejected; notice key unlocks nothing else). Files: dashboard/backend/app/routers/notice.py (new), tests/test_notice.py (new, 10 passing), features/notice-endpoint.md (new), edits to app/config.py, app/main.py, .env.example. Design: hmac compare, 503 if key unset, body {channel_id, message, level info|warn|error, source}, emoji+[source] label, allowed_mentions suppressed, 2000-char truncation, 30 req/min in-memory rate limit, 502 on Discord failure. Reuses direct Discord REST post with DISCORD_TOKEN. Pre-existing: 4 failures in tests/test_auth.py unrelated to this work. Pending: generate NOTICE_API_KEY (vault generate_secret failed with keyring 'logon session does not exist' error; restart vault/bot from a normal desktop session or have user generate it), set it in Railway/.env, wire mom school site, add notice-endpoint to CLAUDE.md feature list, commit, complete feature. Details saved in memory project_notice_endpoint_todo.md."
+    }
+  ],
+  "started_at": "2026-12-06T00:44:59.256438+00:00",
+  "completed_at": null,
+  "total_cost_usd": 0.5659571,
+  "total_input_tokens": 526429,
+  "total_output_tokens": 45024,
+  "prompt_count": 7,
+  "suspended_at": "2026-12-06T08:20:47.157962+00:00"
+}

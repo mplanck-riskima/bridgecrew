@@ -1,0 +1,22 @@
+{
+  "name": "multi-agent-projects",
+  "status": "suspended",
+  "session_id": "905b089a-6d2b-457f-bafc-473a305c7c0e",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "905b089a-6d2b-457f-bafc-473a305c7c0e",
+      "session_start": "2026-12-05T21:06:07.829124+00:00",
+      "source": "rest",
+      "status": "suspended"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-12-05T21:06:07.829124+00:00",
+  "completed_at": null,
+  "total_cost_usd": 31.48330020000001,
+  "total_input_tokens": 36142738,
+  "total_output_tokens": 10876649,
+  "prompt_count": 48,
+  "suspended_at": "2026-12-05T23:59:32.489101+00:00"
+}

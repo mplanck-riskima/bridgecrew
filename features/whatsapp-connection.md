@@ -64,7 +64,7 @@ Group-draft approval is conversational: the agent calls `approve_reply_draft` wh
 - Message templates are not supported (no replies outside the 24h window).
 - Debounce timers, retry counters and rate-limit windows are in memory (single Railway instance assumed); startup recovery re-schedules pending dispatches, but rate-limit windows reset on restart.
 - Drafts stuck in `sending`/`send_unknown` need manual cleanup; there is no API/UI recovery.
-- No dashboard UI for tickets.
+- The dashboard Tickets view (`features/dashboard-tickets.md`) has no reply or draft-approval controls.
 - Channel mapping `project_id` is not validated.
 - Concurrent messages from the same reporter could create two tickets.
 - DM replies have no idempotency guard against concurrent identical submits.
@@ -87,3 +87,29 @@ No credentials existed at implementation time, so nothing was tested against Met
 - `dashboard/backend/app/routers/tickets.py`
 - `orders_mcp_server.py`
 - `tests/test_tickets_mcp.py`, `dashboard/backend/tests/`
+
+## Completion summary
+
+Client and owner feedback becomes per-project tickets that agents and the dashboard can act on. Merged into local main (merge 3935c7a); not yet pushed or deployed.
+
+**What it does**
+- WhatsApp Cloud API: a signed webhook turns DMs and group messages into tickets, with debounced dispatch into the mapped project's Discord thread. DM replies send immediately (24h window); group replies are drafts needing owner approval.
+- Discord tickets: `/create-ticket` files backlog tickets (never auto-dispatched); `work_ticket` runs a ticket now or later via one-time orders (`run_at`).
+- Dashboard: a Tickets page and per-project tab to change status, add notes, work or schedule a ticket, and file new ones.
+
+**Key files**
+- Backend: `dashboard/backend/app/{whatsapp,tickets,ticket_dispatch,ticket_work,order_time}.py`, `app/routers/{whatsapp,tickets,orders}.py`
+- Frontend: `dashboard/frontend/src/{pages/Tickets.tsx,components/tickets/,lib/tickets.ts,lib/pacific.ts}`
+- Bot/MCP: `orders_mcp_server.py`, `core/project_manager.py`, `discord_cogs/tickets.py`
+- Docs: `features/whatsapp-connection.md`, `features/discord-tickets.md`, `features/dashboard-tickets.md`
+
+**Design decisions**
+- Official Cloud API only; replies can only go to the ticket's own source.
+- No reply controls in the dashboard; group approval is conversational (no Discord buttons).
+- Setting backlog or waiting_owner cancels a pending scheduled work order.
+- The bot refreshes each project's thread id on sync; Discord and dashboard tickets prefer it.
+
+**Open items**
+- Never tested against Meta (no credentials yet); the group path also needs an Official Business Account.
+- Restart the bot after deploying the dashboard.
+- 6 older backend test failures (auth, maintainer scheduler) remain.

@@ -15,6 +15,12 @@
       "session_start": "2026-11-22T04:43:35.619483+00:00",
       "source": "rest",
       "status": "suspended"
+    },
+    {
+      "session_id": "c8fa2bf5-924e-4704-a344-fb8e6f9d367e",
+      "session_start": "2026-12-05T21:01:45.493822+00:00",
+      "source": "rest",
+      "status": "suspended"
     }
   ],
   "milestones": [],
@@ -24,5 +30,5 @@
   "total_input_tokens": 611591,
   "total_output_tokens": 135221,
   "prompt_count": 6,
-  "suspended_at": "2026-11-26T05:49:20.632360+00:00"
+  "suspended_at": "2026-12-05T21:01:46.819607+00:00"
 }

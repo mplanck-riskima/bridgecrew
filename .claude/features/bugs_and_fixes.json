@@ -73,9 +73,15 @@
       "session_start": "2026-11-17T03:27:16.832999+00:00",
       "source": "cli",
       "status": "suspended"
+    },
+    {
+      "session_id": "discord-session-20261116",
+      "session_start": "2026-12-05T21:01:44.562382+00:00",
+      "source": "rest",
+      "status": "suspended"
     }
   ],
   "name": "Bugs & Fixes",
   "completed_at": null,
-  "suspended_at": "2026-11-22T02:38:47.124152+00:00"
+  "suspended_at": "2026-12-05T21:01:45.491226+00:00"
 }

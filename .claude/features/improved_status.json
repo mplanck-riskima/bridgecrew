@@ -1,0 +1,21 @@
+{
+  "name": "improved-status",
+  "status": "completed",
+  "session_id": "6a0c025b-9be7-4eb1-8473-e50cc3642572",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "6a0c025b-9be7-4eb1-8473-e50cc3642572",
+      "session_start": "2026-12-05T23:59:32.492265+00:00",
+      "source": "rest",
+      "status": "completed"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-12-05T23:59:32.492265+00:00",
+  "completed_at": "2026-12-06T00:44:17.133048+00:00",
+  "total_cost_usd": 0.2891172000000001,
+  "total_input_tokens": 152324,
+  "total_output_tokens": 14893,
+  "prompt_count": 2
+}

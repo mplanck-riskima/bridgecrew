@@ -1,0 +1,28 @@
+{
+  "name": "whatsapp-connection",
+  "status": "completed",
+  "session_id": "3ca8ac03-9c70-4657-82ac-dbda4b4b97e1",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "a1314b15-2df4-4f09-a6f4-034e5b071373",
+      "session_start": "2026-12-06T08:20:47.162090+00:00",
+      "source": "rest",
+      "status": "abandoned",
+      "abandoned_at": "2026-12-06T20:02:50.389731+00:00"
+    },
+    {
+      "session_id": "3ca8ac03-9c70-4657-82ac-dbda4b4b97e1",
+      "session_start": "2026-12-06T20:02:51.728246+00:00",
+      "source": "cli",
+      "status": "completed"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-12-06T08:20:47.162090+00:00",
+  "completed_at": "2026-12-06T20:02:56.338131+00:00",
+  "total_cost_usd": 26.854500199999993,
+  "total_input_tokens": 21108829,
+  "total_output_tokens": 16909596,
+  "prompt_count": 70
+}

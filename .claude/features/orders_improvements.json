@@ -1,7 +1,7 @@
 {
   "name": "orders-improvements",
-  "status": "active",
-  "session_id": "discord-1489010595083714570",
+  "status": "suspended",
+  "session_id": "discord-bridgecrew",
   "description": "",
   "sessions": [
     {
@@ -21,7 +21,13 @@
       "session_id": "discord-1489010595083714570",
       "session_start": "2026-12-05T03:49:06.967137+00:00",
       "source": "cli",
-      "status": "active"
+      "status": "suspended"
+    },
+    {
+      "session_id": "discord-bridgecrew",
+      "session_start": "2026-12-05T17:50:57.148249+00:00",
+      "source": "cli",
+      "status": "suspended"
     }
   ],
   "milestones": [],
@@ -30,5 +36,6 @@
   "total_cost_usd": 0.7387430500000001,
   "total_input_tokens": 47610,
   "total_output_tokens": 7793,
-  "prompt_count": 1
+  "prompt_count": 1,
+  "suspended_at": "2026-12-05T21:01:44.559433+00:00"
 }
