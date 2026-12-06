@@ -21,24 +21,38 @@ Meta webhook -> `POST /api/whatsapp/webhook` (`app/routers/whatsapp.py`, `app/wh
 2. Groups require an Official Business Account (OBA). Group limits: max 8 participants, and the business cannot add members, so send the client the group invite link.
 3. Configure the webhook URL `https://<dashboard-host>/api/whatsapp/webhook` with the verify token, and subscribe to `messages`.
 4. Set env vars (see `.env.example`): `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_API_VERSION` (default `v21.0`).
-5. Map a group or number to a project with the `map_whatsapp_channel` MCP tool (`external_id`, `kind`, `project_id`, `discord_channel_id`). A message from an unmapped sender posts a notice in the main Discord channel showing the id to map; `list_whatsapp_channels` shows existing mappings.
+5. Map a group or number to a project with the `map_whatsapp_channel` MCP tool (`external_id`, `kind`, `project_id`, `discord_channel_id`). The `project_id` is not validated against the projects collection: take it from `list_projects`. The first message from an unmapped sender posts one notice (once per sender id, tracked in the `whatsapp_unmapped` collection) in the main Discord channel showing the id to map; the notice is posted in the background with mentions suppressed. `list_whatsapp_channels` shows existing mappings.
 
 ## Ticket lifecycle & statuses
 
 `new | triaged | in_progress | waiting_owner | resolved | closed`. Agents move tickets with `update_ticket` (status, note, related order id).
 
+## Inbound message types
+
+- Text messages create or append to a ticket.
+- Image, document, video and audio messages become ticket text `[attachment: <type>]` plus the caption, if any. Media files are not downloaded.
+- Stickers, reactions and other types are stored for dedupe only and never create tickets.
+
 ## Replying
 
 - DM: sent immediately, but only within WhatsApp's 24h customer-service window; outside it the API returns 409.
-- Group: replies are drafts. The owner approves them via the agent in the thread (`approve_reply_draft`, optionally with edited text, or `reject_reply_draft`).
-- Every sent reply is echoed to Discord.
+- Group: replies are drafts. The owner approves them via the agent in the thread (`approve_reply_draft`, optionally with edited text, or `reject_reply_draft`). Drafts expire after 48h: approving an older draft returns 409 ("draft expired, create a new reply") and changes nothing.
+- Every sent reply is echoed to Discord (mentions suppressed).
+- Rate limits (in memory, per dashboard process): per ticket 5 sends per 10 minutes, and 30 sends per minute across all tickets (DM replies and draft approvals both count; every attempted send counts, whatever its outcome); per ticket 10 draft creations per 10 minutes. Excess returns 429. Rejecting a draft is never limited.
+
+## Trust model
+
+Group-draft approval is conversational: the agent calls `approve_reply_draft` when the owner says so in the Discord thread. Client text reaches the agent's prompt, so a client could in principle talk the agent into approving a draft. The blast radius is limited to the same group the client is already in. The owner should decide whether to add explicit Discord approval buttons later.
 
 ## Reliability behaviours
 
 - Webhook signature (`X-Hub-Signature-256`) is verified against the app secret.
 - Dedupe uses a claim/processed model with a 60s in-flight TTL; processing failure returns 500 so Meta retries.
-- A 3-minute debounce merges bursts of messages into one dispatch.
-- Delivery-unknown handling: when a send outcome is ambiguous the draft becomes `send_unknown` and is never retried automatically. Check WhatsApp before resending.
+- A 3-minute debounce merges bursts of messages into one dispatch. The prompt lists every client message since the last successful dispatch (`last_dispatched_at`), oldest first, truncated from the front so the newest survive. Later dispatches use "Follow-up on ticket <id> (status ...)" wording with a title recap.
+- A failed dispatch (Discord error, or the bot id could not be resolved) is retried after 60s, 120s and 240s, then given up until the next message or restart. Skips for closed tickets or a missing channel mapping are not retried.
+- On startup the dashboard schedules dispatch, in the background, for open tickets that were never dispatched or have an inbound message newer than `last_dispatched_at`. A restart can therefore re-post a prompt whose dispatch completed just before the crash.
+- Inbound messages are idempotent per WhatsApp message id at the ticket level too.
+- Delivery-unknown handling: when a send outcome is ambiguous the draft becomes `send_unknown` and is never retried automatically. Check WhatsApp before resending. In the MCP tools, `reply_to_ticket`/`approve_reply_draft` report `delivery_unknown: true` for a network error/timeout, an unparseable 2xx, or any 5xx (including proxy 502/504) unless the server body says `delivery_unknown: false` (the backend says so for definite failures). Send tools use a 35s client timeout.
 - Client text has `[`/`]` and `@` neutralised so clients cannot forge bot markers or ping users.
 
 ## MCP tools
@@ -48,10 +62,10 @@ Meta webhook -> `POST /api/whatsapp/webhook` (`app/routers/whatsapp.py`, `app/wh
 ## Known limitations
 
 - Message templates are not supported (no replies outside the 24h window).
-- Debounce timers are in-memory and lost on dashboard restart (single Railway instance assumed).
+- Debounce timers, retry counters and rate-limit windows are in memory (single Railway instance assumed); startup recovery re-schedules pending dispatches, but rate-limit windows reset on restart.
 - Drafts stuck in `sending`/`send_unknown` need manual cleanup; there is no API/UI recovery.
 - No dashboard UI for tickets.
-- MCP reply/approve treat a proxy 5xx (e.g. Railway 502/504) as a plain error, not delivery-unknown. Agents should check WhatsApp before retrying after any 5xx.
+- Channel mapping `project_id` is not validated.
 - Concurrent messages from the same reporter could create two tickets.
 - DM replies have no idempotency guard against concurrent identical submits.
 
