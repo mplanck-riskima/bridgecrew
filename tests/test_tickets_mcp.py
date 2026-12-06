@@ -109,3 +109,29 @@ def test_map_channel():
         "put", "/api/whatsapp/channels",
         json={"external_id": "g@g.us", "kind": "group", "project_id": "p1", "discord_channel_id": "123"},
     )
+
+
+def test_reply_read_timeout_is_delivery_unknown():
+    with patch.object(m, "_api", side_effect=httpx.ReadTimeout("t")):
+        r = m.reply_to_ticket("t1", "hi")
+    assert r["ok"] is False and r["delivery_unknown"] is True
+    assert "do NOT retry" in r["detail"]
+
+
+def test_approve_connect_error_is_delivery_unknown():
+    with patch.object(m, "_api", side_effect=httpx.ConnectError("c")):
+        r = m.approve_reply_draft("t1", "d1")
+    assert r["ok"] is False and r["delivery_unknown"] is True
+
+
+def test_reject_request_error_raises():
+    with patch.object(m, "_api", side_effect=httpx.ReadTimeout("t")):
+        with pytest.raises(httpx.ReadTimeout):
+            m.reject_reply_draft("t1", "d1")
+
+
+def test_server_body_cannot_overwrite_ok_status():
+    err = _status_error(409, ok=True, status_code=200, detail="x")
+    with patch.object(m, "_api", side_effect=err):
+        r = m.reply_to_ticket("t1", "hi")
+    assert r["ok"] is False and r["status_code"] == 409

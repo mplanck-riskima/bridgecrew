@@ -96,7 +96,7 @@ def list_personas() -> list[dict]:
 
 # --- WhatsApp support tickets -------------------------------------------------
 
-def _api_with_body(method: str, path: str, **kwargs) -> dict:
+def _api_with_body(method: str, path: str, *, sends: bool = True, **kwargs) -> dict:
     """Like _api, but keeps the server's error body instead of raising.
 
     Returns the response JSON plus ok=True, or
@@ -104,6 +104,11 @@ def _api_with_body(method: str, path: str, **kwargs) -> dict:
     """
     try:
         data = _api(method, path, **kwargs)
+    except httpx.RequestError:
+        if not sends:
+            raise
+        return {"ok": False, "delivery_unknown": True,
+                "detail": "request failed/timed out; outcome unknown, do NOT retry, check WhatsApp"}
     except httpx.HTTPStatusError as exc:
         resp = exc.response
         try:
@@ -112,10 +117,8 @@ def _api_with_body(method: str, path: str, **kwargs) -> dict:
             body = None
         if not isinstance(body, dict):
             body = {"detail": body if body is not None else resp.text}
-        return {"ok": False, "status_code": resp.status_code, **body}
-    out = dict(data) if isinstance(data, dict) else {}
-    out["ok"] = True
-    return out
+        return {**body, "ok": False, "status_code": resp.status_code}
+    return {**(data if isinstance(data, dict) else {}), "ok": True}
 
 
 @mcp.tool()
@@ -135,7 +138,7 @@ def get_ticket(ticket_id: str) -> dict:
 def update_ticket(ticket_id: str, status: str = "", note: str = "", related_order_id: str = "") -> dict:
     """Update a ticket's status, add a note, or link a related order. Empty args are left unchanged.
 
-    Never invent fixes or promise timelines in notes meant for customers.
+    Notes are internal history, not customer-facing.
     """
     body = {k: v for k, v in (("status", status), ("note", note),
                               ("related_order_id", related_order_id)) if v}
@@ -149,7 +152,9 @@ def reply_to_ticket(ticket_id: str, text: str) -> dict:
     Group replies are NOT sent directly: they become drafts needing owner
     approval. Surface the draft in the thread and only call approve_reply_draft
     after the owner says so. Never invent fixes or promise timelines.
-    Returns {"ok": bool, ...}; on failure includes status_code and the server's
+    Returns {"status": "sent"} for DMs or {"status": "pending", "draft_id": ...}
+    for groups (plus ok=True); approve returns {"status": "sent"[, "recorded": false]}.
+    On failure returns {"ok": False, ...}; on failure includes status_code and the server's
     error body (409 = 24h window closed / not pending, 422 = invalid). If the
     result has delivery_unknown: true the message MAY have been delivered: do
     NOT retry, tell the owner to check WhatsApp.
@@ -172,7 +177,7 @@ def approve_reply_draft(ticket_id: str, draft_id: str, text: str = "") -> dict:
 @mcp.tool()
 def reject_reply_draft(ticket_id: str, draft_id: str) -> dict:
     """Reject a pending reply draft so it is not sent (use when the owner declines it)."""
-    return _api_with_body("post", f"/api/tickets/{ticket_id}/drafts/{draft_id}/reject")
+    return _api_with_body("post", f"/api/tickets/{ticket_id}/drafts/{draft_id}/reject", sends=False)
 
 
 @mcp.tool()
@@ -183,7 +188,7 @@ def list_whatsapp_channels() -> list[dict]:
 
 @mcp.tool()
 def map_whatsapp_channel(external_id: str, kind: str, project_id: str, discord_channel_id: str) -> dict:
-    """Map a WhatsApp chat/group (external_id; kind e.g. 'group' or 'direct') to a project and Discord channel."""
+    """Map a WhatsApp chat/group (external_id; kind is 'group' or 'dm') to a project and Discord channel."""
     return _api("put", "/api/whatsapp/channels", json={
         "external_id": external_id, "kind": kind,
         "project_id": project_id, "discord_channel_id": discord_channel_id,
