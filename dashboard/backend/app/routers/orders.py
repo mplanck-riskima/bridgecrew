@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -17,6 +19,9 @@ from app.models.ticket import FeatureName
 from app.order_time import as_utc, iso_z, parse_run_at
 
 log = logging.getLogger(__name__)
+
+DISCORD_MESSAGE_LIMIT = 2000
+PROMPT_FILENAME = "order-prompt.txt"
 
 router = APIRouter(tags=["orders"])
 
@@ -242,17 +247,28 @@ async def _dispatch_task(task: dict) -> tuple[str, str]:
         log.warning("Order '%s': feature name would break the markers; sending without it", task.get("name"))
         feature = ""
     order_feature_marker = f"\n[order-feature:{feature}]" if feature else ""
-    full_prompt = (
-        f"{mention}{prompt}\n\n[order]"
+    markers = (
+        f"\n\n[order]"
         f"{persona_marker}{persona_label_marker}{project_marker}"
         f"{order_id_marker}{order_feature_marker}"
     )
+    full_prompt = f"{mention}{prompt}{markers}"
+    attachment = None
+    if len(full_prompt) > DISCORD_MESSAGE_LIMIT:
+        # The bot hands attached files to the agent, so the message only needs to point there.
+        name = re.sub(r"[\[\]\r\n]+", " ", task.get("name") or "").strip()[:100]
+        attachment = (PROMPT_FILENAME, prompt)
+        full_prompt = (
+            f"{mention}Order \"{name}\": the full instructions are in the attached "
+            f"{PROMPT_FILENAME}. Read that file and carry them out.{markers}"
+        )
 
     channel_id = task.get("discord_channel_id") or settings.DISCORD_CHANNEL_ID
     if not channel_id:
         return "failed", "no discord_channel_id and DISCORD_CHANNEL_ID not configured"
 
-    status, detail = await _dispatch_to_discord(channel_id, full_prompt)
+    extra = {"attachment": attachment} if attachment else {}
+    status, detail = await _dispatch_to_discord(channel_id, full_prompt, **extra)
 
     orders_col().update_one(
         {"_id": task["_id"]},
@@ -310,11 +326,17 @@ async def _get_bot_id() -> str:
     return ""
 
 
-async def _dispatch_to_discord(channel_id: str, content: str, suppress_mentions: bool = False) -> tuple[str, str]:
+async def _dispatch_to_discord(
+    channel_id: str,
+    content: str,
+    suppress_mentions: bool = False,
+    attachment: tuple[str, str] | None = None,
+) -> tuple[str, str]:
     """POST a message to a Discord channel via the REST API.
 
     suppress_mentions=True sends allowed_mentions={"parse": []} so the message
     pings nobody (use for content that echoes untrusted text).
+    attachment=(filename, text) uploads the text as a file with the message.
     Returns (status, detail) where status is 'dispatched', 'skipped', or 'failed'.
     """
     if not settings.DISCORD_TOKEN:
@@ -322,17 +344,23 @@ async def _dispatch_to_discord(channel_id: str, content: str, suppress_mentions:
         return "skipped", "DISCORD_TOKEN not configured"
 
     url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
-    headers = {
-        "Authorization": f"Bot {settings.DISCORD_TOKEN}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Authorization": f"Bot {settings.DISCORD_TOKEN}"}  # httpx sets Content-Type
     payload: dict = {"content": content}
     if suppress_mentions:
         payload["allowed_mentions"] = {"parse": []}
 
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(url, headers=headers, json=payload)
+            if attachment:
+                filename, text = attachment
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    data={"payload_json": json.dumps(payload)},
+                    files={"files[0]": (filename, text.encode("utf-8"), "text/plain")},
+                )
+            else:
+                resp = await client.post(url, headers=headers, json=payload)
         if resp.status_code in (200, 201):
             return "dispatched", ""
         detail = f"HTTP {resp.status_code}: {resp.text}"
