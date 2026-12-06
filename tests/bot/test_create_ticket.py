@@ -37,6 +37,16 @@ def env(fake_bot, monkeypatch):
         calls.append(args)
         return {"id": "abcdef1234567890"}
     monkeypatch.setattr(bridgecrew_client, "create_ticket", fake_create)
+    # Never reach a real feature-mcp server: it would register these temp projects
+    from core import mcp_client
+
+    async def _none(*a, **k):
+        return None
+
+    async def _empty(*a, **k):
+        return []
+    monkeypatch.setattr(mcp_client, "get_session_feature", _none)
+    monkeypatch.setattr(mcp_client, "get_features", _empty)
     return SimpleNamespace(bot=bot, project=project, project_dir=project_dir, calls=calls,
                            cog=TicketCog(bot), tmp_path=tmp_path)
 
