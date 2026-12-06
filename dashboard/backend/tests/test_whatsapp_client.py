@@ -90,3 +90,7 @@ async def test_send_text_raises_on_network_error():
         with pytest.raises(whatsapp.WhatsAppSendError) as ei:
             await whatsapp.send_text(to="1", text="x", is_group=False)
     assert ei.value.status == 0
+
+
+def test_verify_signature_non_ascii_header_returns_false():
+    assert whatsapp.verify_signature(b"{}", "sha256=caf\u00e9") is False

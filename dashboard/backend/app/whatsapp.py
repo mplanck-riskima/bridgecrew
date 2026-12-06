@@ -22,7 +22,10 @@ def verify_signature(raw_body: bytes, header: str | None) -> bool:
     if not secret:
         return False
     expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, header[len("sha256="):])
+    try:
+        return hmac.compare_digest(expected.encode(), header[len("sha256="):].encode())
+    except (UnicodeError, TypeError):
+        return False
 
 
 async def send_text(*, to: str, text: str, is_group: bool) -> str:
