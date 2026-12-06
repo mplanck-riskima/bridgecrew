@@ -56,3 +56,28 @@ def test_endpoints_require_auth(client):
     assert client.patch("/api/tickets/x", json={}).status_code == 401
     assert client.get("/api/whatsapp/channels").status_code == 401
     assert client.put("/api/whatsapp/channels", json={}).status_code == 401
+
+
+def test_patch_note_only_adds_one_note_entry(client):
+    a = _mk("p", 1)
+    n = len(a["history"])
+    r = client.patch(f"/api/tickets/{a['_id']}", json={"note": "hi"}, headers=H).json()
+    assert r["status"] == "new" and len(r["history"]) == n + 1
+    assert r["history"][-1]["kind"] == "note" and r["history"][-1]["status"] is None
+
+
+def test_patch_related_order_only_adds_one_link_entry(client):
+    a = _mk("p", 1)
+    n = len(a["history"])
+    r = client.patch(f"/api/tickets/{a['_id']}", json={"related_order_id": "o9"}, headers=H).json()
+    assert r["related_order_id"] == "o9" and r["status"] == "new"
+    assert len(r["history"]) == n + 1 and r["history"][-1]["kind"] == "link"
+    assert "o9" in r["history"][-1]["text"]
+
+
+def test_patch_status_adds_exactly_one_entry(client):
+    a = _mk("p", 1)
+    n = len(a["history"])
+    r = client.patch(f"/api/tickets/{a['_id']}", json={"status": "triaged"}, headers=H).json()
+    assert len(r["history"]) == n + 1 and r["history"][-1]["status"] == "triaged"
+    assert r["reply_drafts"] == []

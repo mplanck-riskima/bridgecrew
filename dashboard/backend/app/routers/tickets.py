@@ -50,16 +50,13 @@ def get_ticket(ticket_id: str) -> dict:
 @router.patch("/tickets/{ticket_id}")
 def patch_ticket(ticket_id: str, body: TicketPatch) -> dict:
     try:
-        if body.status is None:
-            doc = store.get_ticket(ticket_id)
-            if body.related_order_id:
-                doc = store.set_status(
-                    ticket_id, TicketStatus(doc["status"]), body.note, body.related_order_id
-                )
-            return _serialize(doc)
-        return _serialize(
-            store.set_status(ticket_id, body.status, body.note, body.related_order_id or "")
-        )
+        if body.status is not None:
+            return _serialize(
+                store.set_status(ticket_id, body.status, body.note, body.related_order_id or "")
+            )
+        if body.note or body.related_order_id:
+            return _serialize(store.add_note(ticket_id, body.note, body.related_order_id or ""))
+        return _serialize(store.get_ticket(ticket_id))
     except store.TicketNotFound:
         raise HTTPException(status_code=404, detail="Ticket not found")
 

@@ -82,7 +82,7 @@ def create_ticket(
         "source_id": source_id,
         "whatsapp_message_ids": [wa_message_id],
         "related_order_id": None,
-        "drafts": [],
+        "reply_drafts": [],
         "history": [{"at": at, "kind": "message", "text": body, "status": None}],
         "last_inbound_at": at,
         "created_at": at,
@@ -134,6 +134,27 @@ def set_status(
             "$set": updates,
             "$push": {"history": {"at": now, "kind": "status", "text": note, "status": status_value}},
         },
+    )
+    if res.matched_count == 0:
+        raise TicketNotFound(ticket_id)
+    return get_ticket(ticket_id)
+
+
+def add_note(ticket_id: str, note: str = "", related_order_id: str = "") -> dict:
+    """Add one history entry without changing status (note, or order link)."""
+    oid = _oid(ticket_id)
+    now = datetime.now(UTC)
+    updates: dict = {"updated_at": now}
+    if related_order_id:
+        updates["related_order_id"] = related_order_id
+        kind = "link"
+        text = note or f"Linked order {related_order_id}"
+    else:
+        kind = "note"
+        text = note
+    res = db.tickets_col().update_one(
+        {"_id": oid},
+        {"$set": updates, "$push": {"history": {"at": now, "kind": kind, "text": text, "status": None}}},
     )
     if res.matched_count == 0:
         raise TicketNotFound(ticket_id)
