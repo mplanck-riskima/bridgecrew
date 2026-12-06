@@ -77,7 +77,7 @@ def build_work_prompt(ticket: dict) -> str:
         f'- If blocked or the owner is needed, call update_ticket("{tid}", status="waiting_owner", note=<why>) '
         "and say so in this thread.\n"
         "- Do not message the client on WhatsApp unless the owner asks.\n"
-        "- This order was created for you and is one-time; you may cancel or ignore any further runs of it."
+        "- This one-time order will not run again; do not delete it."
     )
     room = min(EXCERPT_LIMIT, PROMPT_LIMIT - len(head) - len(instructions))
     return head + _excerpt(ticket, room) + instructions

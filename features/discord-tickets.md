@@ -16,7 +16,7 @@ Tickets previously came only from WhatsApp. Now the owner can file one from a pr
 - Usage: `/create-ticket title description?` (captains-only, like other commands).
 - Works in a project thread or one of its agent threads. Elsewhere it refuses. The project is not linked to the dashboard -> clear error.
 - Stores a ticket with `status=backlog`, `source_type="discord"`, `created_by` (Discord display name) and `discord_channel_id` = the project's own thread id (`project.thread_id`, even when run from an agent thread). Title 1-120 chars, description up to 4000, both stripped.
-- Replies publicly with `Ticket <short id> created: <title> (backlog)`; failures are ephemeral errors.
+- Replies publicly with `Ticket <short id> created: <title> (backlog)` (mentions suppressed, so a title cannot ping anyone; the id is omitted if the dashboard returned none); failures are ephemeral errors.
 - Backlog tickets are never dispatched: startup recovery, `schedule_dispatch` and `dispatch_now` all skip `source_type == "discord"` and `backlog` (pinned by a test). Reply and draft routes return 409 for Discord tickets (no WhatsApp contact).
 - API: `POST /api/tickets` (authed; `project_id` required, `discord_channel_id` optional).
 
@@ -28,14 +28,14 @@ Flow:
 1. Rejects `resolved`/`closed` tickets. An `in_progress` ticket with a `related_order_id` returns 409 unless `force`.
 2. Resolves the channel (order below), builds a one-off order named `Work ticket: <title (<=60)>`, enabled, `run_at` = given time or now.
 3. Link before dispatch: atomically sets `related_order_id` and `status=in_progress` (remembering the previous values) and adds a `work` history entry, then dispatches. A fast agent that finishes with `update_ticket(resolved)` therefore cannot be overwritten by a late link.
-4. Rollback: if immediate dispatch does not report `dispatched`, the previous status and `related_order_id` are restored (guarded so a concurrent change is not clobbered), the order is deleted, and the API returns 502 with detail.
+4. Rollback: if immediate dispatch does not report `dispatched` (including when the bot's Discord user id cannot be resolved: the bot ignores its own `[order]` posts that do not mention it, so work orders fail instead of posting without a mention; recurring orders keep their old behaviour), the previous status and `related_order_id` are restored (guarded so a concurrent change is not clobbered), the order is deleted, and the API returns 502 with detail.
 5. With `run_at` the order is scheduled and the call returns without dispatching.
 
 Channel resolution order: body `discord_channel_id` -> `ticket.discord_channel_id` -> WhatsApp mapping for `source_id` -> most recent mapping or ticket for the same `project_id` with a channel -> 422 "pass discord_channel_id".
 
 Supersede rules: `force` replaces the ticket's previous work order, which is marked SUPERSEDED (disabled, never fires). Setting the ticket `resolved`/`closed` via PATCH also supersedes its pending work order.
 
-What the work agent is told: the ticket id, the cleaned title, a cleaned excerpt (<= 1200 chars, passed through `clean_client_text` so client text cannot forge bot markers), and an instruction to call `get_ticket(ticket_id)` for the exact text. It should investigate and fix in the project, then call `update_ticket(status="resolved", note=...)`; if blocked or it needs the owner, `update_ticket(status="waiting_owner", note=...)` and say so in the thread; and not message the client on WhatsApp unless the owner asks.
+What the work agent is told: the ticket id, the cleaned title, a cleaned excerpt (<= 1200 chars, passed through `clean_client_text` so client text cannot forge bot markers), and an instruction to call `get_ticket(ticket_id)` for the exact text. It should investigate and fix in the project, then call `update_ticket(status="resolved", note=...)`; if blocked or it needs the owner, `update_ticket(status="waiting_owner", note=...)` and say so in the thread; and not message the client on WhatsApp unless the owner asks. It is told the one-time order will not run again and not to delete it.
 
 ## One-time orders
 
@@ -53,7 +53,7 @@ What the work agent is told: the ticket id, the cleaned title, a cleaned excerpt
 
 - `create_order(..., cron_expr="", run_at="")`: either/or, Pacific default for naive times.
 - `create_ticket(project_id, title, description="", discord_channel_id="")`: files a backlog ticket.
-- `work_ticket(ticket_id, run_at="", force=False, discord_channel_id="")`: 30s timeout. If the outcome is unknown (timeout) it returns a structured `outcome_unknown` result instead of an error; check `get_ticket` before retrying. Returns the server body on 409/422/502.
+- `work_ticket(ticket_id, run_at="", force=False, discord_channel_id="")`: 30s timeout (`WORK_TIMEOUT`). If the outcome is unknown (timeout/network error, or a 2xx with a non-JSON body) it returns a structured `outcome_unknown` result instead of an error; check `get_ticket` before retrying. Returns the server body on 409/422/502; a 502 means dispatch reported failure, so check the project thread (and `get_ticket`) before retrying.
 - Existing `list_tickets`/`get_ticket`/`update_ticket` query and update tickets. The system prompt documents these tools.
 
 ## Known limitations
@@ -61,7 +61,7 @@ What the work agent is told: the ticket id, the cleaned title, a cleaned excerpt
 - Scheduled work orders that fail or are missed leave the ticket `in_progress`; use `force` to re-run.
 - An ambiguous Discord POST (timeout after Discord accepted it) is reported as failure and rolled back, so a retry can double-work.
 - `POST /api/tickets` does not validate `project_id`.
-- `/create-ticket`'s public confirmation echoes the title without suppressing mentions, and refusals after the public defer are visible to the channel.
+- Refusals after `/create-ticket`'s public defer are visible to the channel. (Replies are sent with mentions suppressed; a 2xx without an id is reported as created without the id.)
 - The frontend one-time UI was not verified in a browser (build passes only).
 - DST gap/ambiguous Pacific times are not warned about in the UI.
 - Manually triggering a superseded or completed one-off runs it again by design.

@@ -90,6 +90,8 @@ def test_work_prompt_contains_id_title_and_get_ticket_instruction(mongo):
     assert 'status="waiting_owner"' in p
     assert "WhatsApp" in p
     assert "one-time" in p
+    assert "cancel or ignore" not in p
+    assert "This one-time order will not run again; do not delete it." in p
 
 
 def test_work_prompt_uses_whatsapp_messages_newest_last(mongo):
@@ -535,3 +537,44 @@ def test_patch_non_done_status_keeps_pending_work_order(client, mongo, dispatch)
 
     assert mongo["scheduled_tasks"].find_one({"_id": ObjectId(order_id)})["enabled"] is True
     assert order_id in _job_ids()
+
+
+# --- bot id unresolved (final review fix 6) ---------------------------------
+
+def test_work_now_fails_and_rolls_back_when_bot_id_unresolved(client, mongo, dispatch, monkeypatch):
+    """The bot only accepts its own [order] posts when they mention it, so a
+    mention-less work order would be silently ignored: report failure instead."""
+    from app.routers import orders
+
+    async def no_bot_id():
+        return ""
+
+    monkeypatch.setattr(orders, "_get_bot_id", no_bot_id)
+    d = _discord()
+    r = _work(client, str(d["_id"]))
+    assert r.status_code == 502
+    assert dispatch["calls"] == []
+    assert _orders(mongo) == []
+    assert t.get_ticket(str(d["_id"]))["status"] == "backlog"
+
+
+@pytest.mark.asyncio
+async def test_cron_order_still_dispatches_without_bot_id(mongo, monkeypatch):
+    from app.routers import orders
+
+    calls = []
+
+    async def fake_dispatch(channel_id, content, suppress_mentions=False):
+        calls.append(content)
+        return "dispatched", ""
+
+    async def no_bot_id():
+        return ""
+
+    monkeypatch.setattr(orders, "_dispatch_to_discord", fake_dispatch)
+    monkeypatch.setattr(orders, "_get_bot_id", no_bot_id)
+    oid = mongo["scheduled_tasks"].insert_one({
+        "name": "c", "prompt": "p", "cron_expr": "0 9 * * *", "discord_channel_id": "1",
+        "enabled": True, "last_run": None, "last_status": "unknown"}).inserted_id
+    status, _ = await orders._run_task(mongo["scheduled_tasks"].find_one({"_id": oid}))
+    assert status == "dispatched" and len(calls) == 1

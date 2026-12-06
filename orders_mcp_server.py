@@ -104,6 +104,7 @@ def list_personas() -> list[dict]:
 # --- WhatsApp support tickets -------------------------------------------------
 
 SEND_TIMEOUT = 35  # the backend's WhatsApp send can take up to ~30s
+WORK_TIMEOUT = 30  # POST /work may dispatch to Discord before returning
 
 
 def _api_with_body(method: str, path: str, *, sends: bool = True, **kwargs) -> dict:
@@ -179,8 +180,8 @@ def work_ticket(ticket_id: str, run_at: str = "", force: bool = False, discord_c
     Returns {order_id, scheduled_for, ticket, ok=True}. Errors are returned as
     {"ok": False, "status_code": N, ...}: 409 = already being worked (or the
     ticket is resolved/closed), 422 = no Discord thread found (pass
-    discord_channel_id) or invalid/past run_at, 502 = immediate dispatch to
-    Discord failed (nothing was changed).
+    discord_channel_id) or invalid/past run_at, 502 = dispatch reported
+    failure; check the project thread (and get_ticket) before retrying.
     The work agent should call update_ticket(status="resolved"|"waiting_owner")
     when done; get_ticket returns the exact ticket text.
     """
@@ -192,12 +193,12 @@ def work_ticket(ticket_id: str, run_at: str = "", force: bool = False, discord_c
     if discord_channel_id:
         body["discord_channel_id"] = discord_channel_id
     try:
-        return _api_with_body("post", f"/api/tickets/{ticket_id}/work", sends=False, timeout=30, json=body)
-    except httpx.RequestError:
+        return _api_with_body("post", f"/api/tickets/{ticket_id}/work", sends=False, timeout=WORK_TIMEOUT, json=body)
+    except (httpx.RequestError, ValueError):  # timeout/network error or non-JSON 2xx
         return {
             "ok": False,
             "outcome_unknown": True,
-            "detail": "request timed out or failed; the order may already have been created — "
+            "detail": "request timed out, failed or returned an unreadable response; the order may already have been created — "
                       "call get_ticket(ticket_id) and check related_order_id/status before retrying; do NOT use force",
         }
 

@@ -215,6 +215,10 @@ async def _dispatch_task(task: dict) -> tuple[str, str]:
         return "skipped", "no prompt configured"
 
     bot_id = await _get_bot_id()
+    if not bot_id and task.get("ticket_id"):
+        # The bot ignores its own [order] posts unless they mention it, so a
+        # mention-less ticket work order would never run: report failure.
+        return "failed", "could not resolve the bot's Discord user id (work order would be ignored)"
     mention = f"<@{bot_id}> " if bot_id else ""
     if task.get("prompt_template_id"):
         tmpl = prompt_templates_col().find_one({"_id": ObjectId(task["prompt_template_id"])}, {"name": 1})

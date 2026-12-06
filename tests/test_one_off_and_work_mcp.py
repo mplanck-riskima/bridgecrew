@@ -77,3 +77,23 @@ def test_work_ticket_timeout_30_and_unknown_outcome():
     assert a.call_args.kwargs["timeout"] == 30
     assert r["ok"] is False and r["outcome_unknown"] is True
     assert "do NOT use force" in r["detail"] and "get_ticket" in r["detail"]
+
+
+def test_work_ticket_uses_named_timeout_constant():
+    assert m.WORK_TIMEOUT == 30
+    with patch.object(m, "WORK_TIMEOUT", 7), patch.object(m, "_api", return_value={}) as a:
+        m.work_ticket("t1")
+    assert a.call_args.kwargs["timeout"] == 7
+
+
+def test_work_ticket_non_json_2xx_is_outcome_unknown():
+    with patch.object(m, "_api", side_effect=ValueError("not json")):
+        r = m.work_ticket("t1")
+    assert r["ok"] is False and r["outcome_unknown"] is True
+    assert "get_ticket" in r["detail"] and "do NOT use force" in r["detail"]
+
+
+def test_work_ticket_docstring_502_wording():
+    doc = " ".join(m.work_ticket.__doc__.split())
+    assert "nothing was changed" not in doc
+    assert "dispatch reported failure; check the project thread (and get_ticket) before retrying" in doc
