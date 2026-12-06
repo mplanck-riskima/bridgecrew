@@ -81,6 +81,22 @@ async def test_dashboard_channel_registration_skipped_for_agent_threads(env, in_
     assert update.called is (not in_agent)
 
 
+async def test_dashboard_channel_registration_sends_project_thread_id(env):
+    import core.bridgecrew_client as bc
+    update_project_state(env.project_dir, lambda s: s.update(
+        {"bridgecrew_project_id": "bc-1", "default_session_id": "s-parent"}))
+    env.mcp.get_session_feature.side_effect = lambda pdir, sid, **kw: {"name": "feat-p"}
+    update = MagicMock()
+    with patch.object(bc, "update_project", update), \
+         patch.object(bc, "get_project_prompt", MagicMock(return_value=("", "", ""))), \
+         patch.object(bc, "report_activity", MagicMock()), \
+         patch.object(bc, "get_project_default_feature", MagicMock(return_value=None), create=True):
+        # the prompt arrives somewhere other than the project thread
+        await env.prompt_cog._process_prompt(_prompt_item(env, 424242))
+        await asyncio.sleep(0.05)
+    update.assert_called_once_with("bc-1", {"discord_channel_id": str(env.project.thread_id)})
+
+
 # 5. a transient feature-mcp error does not unbind the agent from its feature
 async def _prompt_needing_registration(env, result):
     agent = _make_agent(env, AGENT_A, "a")

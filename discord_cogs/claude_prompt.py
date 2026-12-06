@@ -2027,9 +2027,9 @@ class ClaudePromptCog(commands.Cog):
 
         # Auto-register the project's Discord channel ID (fire-and-forget, once per project)
         # (never from an agent thread: the dashboard channel is the project thread)
-        if bridgecrew_project_id and project and agent_id is None and not state.get("discord_channel_registered"):
+        if bridgecrew_project_id and project and project.thread_id and agent_id is None and not state.get("discord_channel_registered"):
             from core.bridgecrew_client import update_project as _update_project
-            _channel_id_str = str(message.channel.id)
+            _channel_id_str = str(project.thread_id)
             loop.run_in_executor(
                 None,
                 lambda: _update_project(bridgecrew_project_id, {"discord_channel_id": _channel_id_str}),

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections.abc import Mapping
 from pathlib import Path
@@ -288,6 +289,19 @@ class ProjectManager:
                     s["bridgecrew_project_id"] = _id
             # Locked read-modify-write (also ensures state.json exists)
             state = update_project_state(project_dir, _apply_link)
+
+            # Keep the dashboard's thread id current: ticket work is dispatched to it.
+            # `thread` is None when (re)creation failed; the tracked id is then stale.
+            if thread and name not in archived_names and state.get("bridgecrew_project_id"):
+                try:
+                    from core.bridgecrew_client import update_project as _update_project
+                    await asyncio.to_thread(
+                        _update_project,
+                        state["bridgecrew_project_id"],
+                        {"discord_channel_id": str(thread.id)},
+                    )
+                except Exception as exc:
+                    log.warning("Failed to update dashboard thread id for %s: %s", name, exc)
 
             # Sync features from local feature-mcp JSON store → dashboard
             if state.get("bridgecrew_project_id"):
