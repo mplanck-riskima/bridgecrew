@@ -39,6 +39,9 @@ def live_project(tmp_path):
 
     Callers must use @skip_no_server to avoid reaching this fixture when the server is down.
     """
+    # Dot-prefixed so the live server never persists it to projects.json
+    # (it would otherwise be picked up as a real project).
+    tmp_path = tmp_path.parent / f".{tmp_path.name}"
     (tmp_path / ".claude" / "features").mkdir(parents=True)
     client = httpx.Client(base_url=SERVER_URL, timeout=10.0)
 
@@ -128,7 +131,7 @@ def test_live_lifecycle_complete(live_project):
 @skip_no_server
 def test_server_auto_registers_unknown_project(live_project, tmp_path_factory):
     _, client = live_project
-    new_dir = tmp_path_factory.mktemp("unregistered")
+    new_dir = tmp_path_factory.mktemp(".unregistered")
     r = client.post(
         f"/api/projects/{_enc(new_dir)}/features/x/start",
         json={"session_id": "s"},

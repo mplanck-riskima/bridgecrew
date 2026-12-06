@@ -29,7 +29,7 @@ def test_get_features_empty(client):
 
 def test_get_features_unknown_project_auto_registers(client, tmp_path_factory):
     c, store, tmp_project = client
-    new_dir = tmp_path_factory.mktemp("unregistered")
+    new_dir = tmp_path_factory.mktemp(".unregistered")
     r = c.get(f"/api/projects/{_encode(new_dir)}/features")
     assert r.status_code == 200
     assert r.json() == []
@@ -158,7 +158,7 @@ def test_rest_start_force(client):
 
 def test_rest_start_unknown_project_auto_registers(client, tmp_path_factory):
     c, store, tmp_project = client
-    new_dir = tmp_path_factory.mktemp("unregistered")
+    new_dir = tmp_path_factory.mktemp(".unregistered")
     r = c.post(
         f"/api/projects/{_encode(new_dir)}/features/x/start",
         json={"session_id": "s"},

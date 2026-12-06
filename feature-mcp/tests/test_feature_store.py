@@ -2,7 +2,7 @@
 import json
 import pytest
 from pathlib import Path
-from feature_store import to_snake, _atomic_write
+from feature_store import to_snake, _atomic_write, FeatureStore
 
 
 def test_to_snake_basic():
@@ -62,6 +62,18 @@ def test_ensure_project_dir_auto_registers_unknown(store, tmp_path):
     assert p == new_dir
     assert (new_dir / ".claude" / "features").is_dir()
     assert new_dir in store._projects
+
+
+def test_dot_prefixed_project_not_persisted(tmp_path):
+    import json
+    cfg = tmp_path / "projects.json"
+    cfg.write_text("[]")
+    s = FeatureStore([], config_path=cfg)
+    s.ensure_project_dir(str(tmp_path / "visible"))
+    s.ensure_project_dir(str(tmp_path / ".hidden"))
+    saved = json.loads(cfg.read_text())
+    assert any(x.endswith("/visible") for x in saved)
+    assert not any(".hidden" in x for x in saved)
 
 # --- Task 4: Session routing tests ---
 

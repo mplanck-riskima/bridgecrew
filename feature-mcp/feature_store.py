@@ -46,14 +46,18 @@ class FeatureStore:
         if p not in self._projects:
             self._projects.append(p)
             (p / ".claude" / "features").mkdir(parents=True, exist_ok=True)
-            self._persist_projects()
+            # Dot-prefixed dirs (e.g. test scratch dirs) are kept in memory only,
+            # mirroring how the bot's workspace scan ignores hidden folders.
+            if not p.name.startswith("."):
+                self._persist_projects()
         return p
 
     def _persist_projects(self) -> None:
         if not self._config_path:
             return
         try:
-            _atomic_write(self._config_path, [str(p).replace("\\", "/") for p in self._projects])
+            _atomic_write(self._config_path, [str(p).replace("\\", "/") for p in self._projects
+                                              if not p.name.startswith(".")])
         except Exception:
             pass
 
