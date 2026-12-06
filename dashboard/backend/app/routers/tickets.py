@@ -23,6 +23,10 @@ DRAFT_TTL = timedelta(hours=48)
 ECHO_LIMIT = 1900
 ReplyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
+TicketTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+TicketDescription = Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)]
+NO_WA_CONTACT = "Discord-created tickets have no WhatsApp contact"
+
 router = APIRouter(tags=["tickets"])
 
 
@@ -35,6 +39,14 @@ class TicketPatch(BaseModel):
     status: TicketStatus | None = None
     note: str = ""
     related_order_id: str | None = None
+
+
+class TicketCreate(BaseModel):
+    project_id: Annotated[str, StringConstraints(min_length=1)]
+    title: TicketTitle
+    description: TicketDescription = ""
+    discord_channel_id: str = ""
+    reporter_name: str = ""
 
 
 class ChannelBody(BaseModel):
@@ -52,6 +64,15 @@ def list_tickets(project_id: str | None = None, status: str | None = None) -> li
     if status:
         query["status"] = status
     return [_serialize(d) for d in db.tickets_col().find(query).sort("updated_at", -1)]
+
+
+@router.post("/tickets", status_code=201)
+def create_ticket(body: TicketCreate) -> dict:
+    return _serialize(
+        store.create_discord_ticket(
+            body.project_id, body.title, body.description, body.discord_channel_id, body.reporter_name
+        )
+    )
 
 
 @router.get("/tickets/{ticket_id}")
@@ -156,6 +177,8 @@ async def reply_to_ticket(ticket_id: str, body: ReplyBody):
         ticket = store.get_ticket(ticket_id)
     except store.TicketNotFound:
         raise HTTPException(status_code=404, detail="Ticket not found")
+    if ticket.get("source_type") == "discord":
+        raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
     text = body.text
     if ticket.get("source_type") == "group":
         try:
@@ -210,6 +233,8 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
     edited = body.text if body else None
     try:
         ticket = store.get_ticket(ticket_id)
+        if ticket.get("source_type") == "discord":
+            raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
         if ticket.get("source_type") != "group":
             raise HTTPException(status_code=409, detail="Only group drafts can be approved")
         current = store._find_draft(ticket_id, draft_id)
@@ -253,6 +278,8 @@ async def approve_draft(ticket_id: str, draft_id: str, body: ApproveBody | None 
 @router.post("/tickets/{ticket_id}/drafts/{draft_id}/reject")
 def reject_draft(ticket_id: str, draft_id: str) -> dict:
     try:
+        if store.get_ticket(ticket_id).get("source_type") == "discord":
+            raise HTTPException(status_code=409, detail=NO_WA_CONTACT)
         store.reject_draft(ticket_id, draft_id)
     except (store.TicketNotFound, store.DraftNotFound):
         raise _not_found()

@@ -87,8 +87,14 @@ def build_prompt(ticket: dict, bot_id: str) -> str:
     return head + body + tail
 
 
+def _never_dispatched(ticket: dict) -> bool:
+    return ticket.get("source_type") == "discord" or ticket.get("status") == TicketStatus.BACKLOG.value
+
+
 async def dispatch_now(ticket_id: str) -> str:
     ticket = tickets.get_ticket(ticket_id)
+    if _never_dispatched(ticket):
+        return "skipped"
     if ticket.get("status") in (TicketStatus.CLOSED.value, TicketStatus.RESOLVED.value):
         return "skipped"
     channel = tickets.resolve_channel(ticket["source_id"])
@@ -157,6 +163,11 @@ def _schedule(ticket_id: str, delay: float) -> None:
 
 def schedule_dispatch(ticket_id: str) -> None:
     """(Re)start the debounce for a ticket; a fresh trigger resets its retry budget."""
+    try:
+        if _never_dispatched(tickets.get_ticket(ticket_id)):
+            return
+    except tickets.TicketNotFound:
+        pass
     _attempts.pop(ticket_id, None)
     _schedule(ticket_id, DEBOUNCE_SECONDS)
 

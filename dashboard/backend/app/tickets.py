@@ -93,6 +93,37 @@ def create_ticket(
     return doc
 
 
+def create_discord_ticket(
+    project_id: str,
+    title: str,
+    description: str,
+    discord_channel_id: str,
+    reporter_name: str,
+) -> dict:
+    """Create a backlog ticket from Discord; never dispatched (no WhatsApp contact)."""
+    now = datetime.now(UTC)
+    doc = {
+        "project_id": project_id,
+        "title": title,
+        "body": description or title,
+        "status": TicketStatus.BACKLOG.value,
+        "reporter": {"name": reporter_name, "phone": ""},
+        "source_type": "discord",
+        "source_id": discord_channel_id or "",
+        "discord_channel_id": discord_channel_id or "",
+        "created_by": reporter_name,
+        "whatsapp_message_ids": [],
+        "related_order_id": None,
+        "reply_drafts": [],
+        "history": [{"at": now, "kind": "created", "text": title, "status": None}],
+        "last_inbound_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    doc["_id"] = db.tickets_col().insert_one(doc).inserted_id
+    return doc
+
+
 def get_ticket(ticket_id: str) -> dict:
     doc = db.tickets_col().find_one({"_id": _oid(ticket_id)})
     if doc is None:
@@ -124,7 +155,8 @@ def mark_dispatched(ticket_id: str, watermark: datetime) -> None:
 def tickets_needing_dispatch() -> list[dict]:
     """Open tickets never dispatched, or with an inbound message newer than the last dispatch."""
     out = []
-    for doc in db.tickets_col().find({"status": {"$nin": _DONE}}):
+    query = {"status": {"$nin": _DONE + [TicketStatus.BACKLOG.value]}, "source_type": {"$ne": "discord"}}
+    for doc in db.tickets_col().find(query):
         last = doc.get("last_dispatched_at")
         if last is None or _aware(doc["last_inbound_at"]) > _aware(last):
             out.append(doc)
