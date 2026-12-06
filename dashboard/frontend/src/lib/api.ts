@@ -13,6 +13,8 @@ import type {
   Project,
   ProjectMaintainer,
   PromptTemplate,
+  Ticket,
+  TicketStatus,
 } from "./types";
 import { TOKEN_KEY } from "@/context/AuthContext";
 
@@ -87,6 +89,32 @@ export const api = {
       method: "POST",
     }),
 
+  // Tickets
+  getTickets: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return request<Ticket[]>(`/tickets${qs}`);
+  },
+  updateTicket: (id: string, data: { status?: TicketStatus; note?: string }) =>
+    request<Ticket>(`/tickets/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
+  workTicket: (id: string, data: { run_at?: string; force?: boolean }) =>
+    request<{ order_id: string; scheduled_for: string | null; ticket: Ticket }>(
+      `/tickets/${encodeURIComponent(id)}/work`,
+      { method: "POST", body: JSON.stringify(data) },
+    ),
+  createTicket: (data: {
+    project_id: string;
+    title: string;
+    description: string;
+    reporter_name: string;
+  }) =>
+    request<Ticket>("/tickets", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
   // Maintainers
   getMaintainers: (projectId: string) =>
     request<ProjectMaintainer[]>(`/maintainers?project_id=${encodeURIComponent(projectId)}`),
@@ -151,6 +179,7 @@ export const api = {
 
   // Projects
   getProjects: () => request<Project[]>("/projects"),
+  getAllProjects: () => request<Project[]>("/projects?include_archived=true"),
   getProject: (id: string) => request<Project>(`/projects/${id}`),
   createProject: (data: { name: string; description?: string }) =>
     request<Project>("/projects", {
