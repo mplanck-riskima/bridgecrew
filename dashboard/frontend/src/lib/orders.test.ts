@@ -6,6 +6,7 @@ import {
   isFormValid,
   listOrders,
   pickProject,
+  recordEdits,
   resultLabel,
   scheduleLabel,
   stateLabel,
@@ -104,6 +105,14 @@ describe("form", () => {
     expect(isDirty(formFromOrder(o), o)).toBe(false);
     expect(isDirty({ ...formFromOrder(o), name: "z" }, o)).toBe(true);
     expect(isDirty(EMPTY_FORM)).toBe(false);
+  });
+
+  it("keeps only what the user touched, so other fields follow the server", () => {
+    const shown = formFromOrder(cron("a"));
+    const edits = recordEdits({}, shown, { ...shown, name: "mine" });
+    expect(edits).toEqual({ name: "mine" });
+    const fresh = formFromOrder(cron("a", { prompt: "changed elsewhere" }));
+    expect({ ...fresh, ...edits }).toMatchObject({ name: "mine", prompt: "changed elsewhere" });
   });
 
   it("validates name, prompt and schedule", () => {

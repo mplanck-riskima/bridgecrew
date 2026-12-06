@@ -19,7 +19,7 @@ export default function UpcomingSection({ orders, projects, error }: Props) {
       {!orders && !error && <Loading />}
       {orders && upcoming.length === 0 && !error && <Note>No upcoming orders</Note>}
       {upcoming.map((o) => (
-        <Link key={o.id} to="/orders" className={rowCls}>
+        <Link key={o.id} to={`/orders/${o.id}`} className={rowCls}>
           <span className="text-sm text-lcars-text break-words min-w-0">
             <span className="text-lcars-amber">{formatPacific(o.next_run_at as string)}</span> {o.name}
           </span>

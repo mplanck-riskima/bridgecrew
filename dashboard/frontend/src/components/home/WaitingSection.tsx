@@ -46,7 +46,7 @@ export default function WaitingSection({ tickets, projects, orders, error, onSel
         <div className="px-3 pt-2 text-xs font-mono tracking-widest text-lcars-cyan uppercase">Orders</div>
       )}
       {troubled.map((o) => (
-        <Link key={o.id} to="/orders" className={rowCls}>
+        <Link key={o.id} to={`/orders/${o.id}`} className={rowCls}>
           <span className="text-sm text-lcars-text break-words min-w-0">Order "{o.name}"</span>
           <span className="text-xs text-lcars-red">
             {o.last_status}

@@ -117,6 +117,12 @@ export function formFromOrder(o: Order): OrderForm {
   };
 }
 
+/** Adds the fields that differ between what was shown and what the user made it. */
+export function recordEdits(edits: Partial<OrderForm>, shown: OrderForm, next: OrderForm): Partial<OrderForm> {
+  const changed = (Object.keys(next) as (keyof OrderForm)[]).filter((k) => next[k] !== shown[k]);
+  return { ...edits, ...Object.fromEntries(changed.map((k) => [k, next[k]])) };
+}
+
 export function isDirty(form: OrderForm, original?: Order): boolean {
   const base = original ? formFromOrder(original) : EMPTY_FORM;
   return (Object.keys(base) as (keyof OrderForm)[]).some((k) => form[k] !== base[k]);
