@@ -1,4 +1,4 @@
-"""Agent threads: /spawn-agent and /close-agent."""
+"""Agent threads: /spawn-agent, /close-agent and /list-agents."""
 import asyncio
 import logging
 from pathlib import Path
@@ -523,6 +523,46 @@ class AgentCog(commands.Cog):
                                            f"changes (see the note in this thread).")
         else:
             await self._reply(interaction, f"Agent `{agent.name}` closed.")
+
+    # ── /list-agents ───────────────────────────────────────────────────────────
+
+    def _activity(self, thread_id: int) -> str:
+        """"busy" or "idle" for an agent thread, plus how many prompts are waiting."""
+        prompt_cog = self.bot.cogs.get("ClaudePromptCog")
+        worker = getattr(prompt_cog, "_workers", {}).get(thread_id)
+        state = "busy" if worker is not None and not worker.done() else "idle"
+        queue = getattr(prompt_cog, "_queues", {}).get(thread_id)
+        # asyncio.Queue has no public iteration; same access pattern as /list-queue
+        waiting = sum(not item.cancelled for item in queue._queue) if queue is not None else 0
+        return f"{state}, {waiting} queued" if waiting else state
+
+    @app_commands.command(name="list-agents", description="List this project's active agent threads")
+    @captains_only()
+    async def list_agents(self, interaction: discord.Interaction) -> None:
+        project, _ = self._resolve_project(interaction.channel)
+        if project is None:
+            await interaction.response.send_message(
+                "Use `/list-agents` inside a project thread (or one of its agent threads).", ephemeral=True)
+            return
+        agents = sorted(self.bot.project_manager.agents_for_project(project.name),
+                        key=lambda a: a.created_at)
+        if not agents:
+            await interaction.response.send_message(
+                f"No active agents in `{project.name}`. Start one with `/spawn-agent`.", ephemeral=True)
+            return
+
+        messages = [f"**Active agents in `{project.name}` ({len(agents)}):**"]
+        for agent in agents:
+            where = f"branch `{agent.branch}`" if agent.branch else "shared checkout"
+            line = (f"- <#{agent.thread_id}> · feature `{agent.feature_name}` · {where} · "
+                    f"{self._activity(agent.thread_id)}")
+            if len(messages[-1]) + len(line) + 1 > 2000:  # Discord message limit
+                messages.append(line)
+            else:
+                messages[-1] += "\n" + line
+        await interaction.response.send_message(messages[0], ephemeral=True)
+        for message in messages[1:]:
+            await interaction.followup.send(message, ephemeral=True)
 
     @spawn_agent.autocomplete("feature")
     async def spawn_agent_feature_autocomplete(

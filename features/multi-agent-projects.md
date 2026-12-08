@@ -12,6 +12,7 @@ A project can now run several Claude agents at once. `/spawn-agent` creates an a
   - `base_branch` defaults to the branch checked out in the main project directory.
   - If a step fails, earlier steps (thread, worktree) are rolled back. The feature start itself runs later in the agent's queue; if it fails (feature held elsewhere, feature-mcp conflict or error), the new agent is closed again: thread archived, clean worktree removed, the new `agent/<name>` branch deleted if it has no commits, and the reason posted in the project thread.
 - `/close-agent`: run in the agent thread. It cancels the running process, clears the queue, stops the worker, removes the worktree if clean, marks the agent closed, then archives and locks the thread. If the agent's feature is not completed, the feature is left as is but the agent's feature-mcp session lock on it is released (abandoned), so it can be resumed elsewhere. Completing the agent's feature also closes it; for worktree agents the completion run commits its `CLAUDE.md` edit on the agent branch so the worktree is clean.
+- `/list-agents`: run in a project thread or one of its agent threads. Privately lists the project's active agents, oldest first: thread link, feature, branch or shared checkout, busy/idle, and the number of queued prompts. Closed agents are not listed.
 
 Discord cannot nest threads, so the agent thread is a sibling of the project thread in the same parent channel, named `agent: <project> / <name>`. Each thread links to the other.
 
