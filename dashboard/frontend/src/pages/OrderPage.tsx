@@ -1,15 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Link, useLocation, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import OrderFields from "@/components/orders/OrderFields";
 import { primaryBtn, secondaryBtn } from "@/components/tickets/shared";
 import { api } from "@/lib/api";
 import {
-  EMPTY_FORM,
   formFromOrder,
   isDirty,
   isFinished,
   isFormValid,
+  newOrderForm,
   recordEdits,
   resultLabel,
   stateLabel,
@@ -32,8 +32,9 @@ const loading = <div className="text-lcars-muted font-mono text-sm animate-pulse
 function OrderEditor({ id }: { id?: string }) {
   const navigate = useNavigate();
   const location = useLocation();
+  const [params] = useSearchParams();
   const queryClient = useQueryClient();
-  const listPath = `/orders${(location.state as { from?: string } | null)?.from ?? ""}`;
+  const listPath = (location.state as { back?: string } | null)?.back ?? "/orders";
 
   const ordersQuery = useQuery({
     queryKey: ["orders"],
@@ -49,8 +50,10 @@ function OrderEditor({ id }: { id?: string }) {
   const [message, setMessage] = useState<string | null>(null);
 
   const order = ordersQuery.data?.find((o) => o.id === id);
-  const form = { ...(order ? formFromOrder(order) : EMPTY_FORM), ...edits };
-  const dirty = isDirty(form, order);
+  // A new order may start on a project (?project=...), which must not count as an edit.
+  const blank = newOrderForm(params.get("project"), projectsQuery.data ?? []);
+  const form = { ...(order ? formFromOrder(order) : blank), ...edits };
+  const dirty = isDirty(form, order, blank);
 
   useEffect(() => {
     if (!dirty) return;

@@ -1,12 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router";
+import OrderGroups from "@/components/orders/OrderGroups";
 import { inputCls, primaryBtn } from "@/components/tickets/shared";
 import { api } from "@/lib/api";
-import { isFinished, listOrders, resultLabel, scheduleLabel } from "@/lib/orders";
+import { listOrders } from "@/lib/orders";
 import type { StatusView } from "@/lib/orders";
-import { formatPacific } from "@/lib/pacific";
 import { errorDetail } from "@/lib/tickets";
-import type { Order } from "@/lib/types";
 
 const REFRESH_MS = 30_000;
 
@@ -16,40 +15,6 @@ const VIEWS: { value: StatusView; label: string }[] = [
   { value: "finished", label: "Finished" },
   { value: "all", label: "All" },
 ];
-
-const RESULT_COLORS: Record<string, string> = {
-  dispatched: "text-lcars-green",
-  failed: "text-lcars-red",
-  missed: "text-lcars-red",
-  skipped: "text-lcars-amber",
-  superseded: "text-lcars-amber",
-};
-
-const headingCls = "px-3 py-1 border-b border-lcars-border text-xs font-mono tracking-[0.2em] uppercase";
-
-function Rows({ orders, projectName, from }: { orders: Order[]; projectName: (id: string) => string; from: string }) {
-  return (
-    <div className="divide-y divide-lcars-border">
-      {orders.map((o) => {
-        const when = isFinished(o) ? (o.completed_at ?? o.last_run ?? o.run_at) : o.enabled ? o.next_run_at : null;
-        return (
-          <Link
-            key={o.id}
-            to={`/orders/${o.id}`}
-            state={{ from }}
-            className="flex flex-col sm:grid sm:grid-cols-[13rem_minmax(0,2fr)_minmax(0,1fr)_minmax(0,1.5fr)_5rem] sm:items-center gap-x-3 gap-y-0.5 px-3 py-2 text-xs font-mono hover:bg-lcars-border/30 transition-colors"
-          >
-            <span className="text-lcars-amber">{when ? formatPacific(when) : "—"}</span>
-            <span className="text-lcars-text text-sm break-words sm:truncate" title={o.name}>{o.name}</span>
-            <span className="text-lcars-cyan truncate">{projectName(o.project_id)}</span>
-            <span className="text-lcars-muted truncate" title={scheduleLabel(o)}>{scheduleLabel(o)}</span>
-            <span className={RESULT_COLORS[o.last_status] ?? "text-lcars-muted"}>{resultLabel(o)}</span>
-          </Link>
-        );
-      })}
-    </div>
-  );
-}
 
 export default function Orders() {
   const location = useLocation();
@@ -89,7 +54,7 @@ export default function Orders() {
           <div className="w-1 h-6 bg-lcars-orange" />
           <h1 className="text-lcars-orange font-mono text-xs tracking-[0.3em] uppercase">Standing Orders</h1>
         </div>
-        <Link to="/orders/new" state={{ from: location.search }} className={primaryBtn}>+ New Order</Link>
+        <Link to="/orders/new" state={{ back: `/orders${location.search}` }} className={primaryBtn}>+ New Order</Link>
       </div>
 
       <div className="flex flex-col sm:flex-row gap-2">
@@ -139,20 +104,12 @@ export default function Orders() {
       ) : attention.length === 0 && rows.length === 0 ? (
         <div className="text-lcars-muted font-mono text-sm p-4">No orders match</div>
       ) : (
-        <>
-          {attention.length > 0 && (
-            <div className="bg-lcars-panel border border-lcars-red">
-              <h2 className={`${headingCls} text-lcars-red`}>Needs attention · {attention.length}</h2>
-              <Rows orders={attention} projectName={projectName} from={location.search} />
-            </div>
-          )}
-          {rows.length > 0 && (
-            <div className="bg-lcars-panel border border-lcars-border">
-              {attention.length > 0 && <h2 className={`${headingCls} text-lcars-orange`}>Upcoming · {rows.length}</h2>}
-              <Rows orders={rows} projectName={projectName} from={location.search} />
-            </div>
-          )}
-        </>
+        <OrderGroups
+          attention={attention}
+          rows={rows}
+          projectName={projectName}
+          back={`/orders${location.search}`}
+        />
       )}
     </div>
   );

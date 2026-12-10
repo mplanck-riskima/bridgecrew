@@ -123,8 +123,8 @@ export function recordEdits(edits: Partial<OrderForm>, shown: OrderForm, next: O
   return { ...edits, ...Object.fromEntries(changed.map((k) => [k, next[k]])) };
 }
 
-export function isDirty(form: OrderForm, original?: Order): boolean {
-  const base = original ? formFromOrder(original) : EMPTY_FORM;
+export function isDirty(form: OrderForm, original?: Order, blank: OrderForm = EMPTY_FORM): boolean {
+  const base = original ? formFromOrder(original) : blank;
   return (Object.keys(base) as (keyof OrderForm)[]).some((k) => form[k] !== base[k]);
 }
 
@@ -156,6 +156,11 @@ export function toUpdatePayload(form: OrderForm, original: Order): Partial<Order
   const payload = fields(form, original);
   const revive = form.mode === "once" && isFinished(original) && timeChanged(form, original);
   return revive ? { ...payload, enabled: true } : payload;
+}
+
+/** The starting form for a new order, optionally already on a project (and that project's thread). */
+export function newOrderForm(projectId: string | null, projects: Project[]): OrderForm {
+  return projectId ? pickProject(EMPTY_FORM, projectId, projects) : EMPTY_FORM;
 }
 
 /** The user's edits applied to the newest copy of the order, which may have run or changed since it was shown. */
