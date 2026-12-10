@@ -1,18 +1,21 @@
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import MarkdownContent from "@/components/MarkdownContent";
 import StatusBadge from "@/components/StatusBadge";
 import { api } from "@/lib/api";
-import MaintainerTab from "@/components/MaintainerTab";
+import ProjectOrders from "@/components/orders/ProjectOrders";
 import TicketList from "@/components/tickets/TicketList";
-import type { ActivityEntry, Feature, FeatureCostBreakdown, Project, ProjectMaintainer, PromptTemplate } from "@/lib/types";
+import type { ActivityEntry, Feature, FeatureCostBreakdown, Project, PromptTemplate } from "@/lib/types";
 import { formatCurrency, formatDate } from "@/lib/utils";
 
-type Tab = "features" | "tickets" | "activity" | "maintainer";
+type Tab = "features" | "tickets" | "activity" | "orders";
+const TABS: Tab[] = ["features", "tickets", "activity", "orders"];
 
 export default function ProjectDetail() {
   const { id } = useParams<{ id: string }>();
-  const [tab, setTab] = useState<Tab>("features");
+  const [params] = useSearchParams();
+  const wanted = params.get("tab");
+  const [tab, setTab] = useState<Tab>(TABS.find((t) => t === wanted) ?? "features");
   const [project, setProject] = useState<Project | null>(null);
   const [prompts, setPrompts] = useState<PromptTemplate[]>([]);
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
@@ -22,7 +25,6 @@ export default function ProjectDetail() {
   const [savingDefaultFeature, setSavingDefaultFeature] = useState(false);
   const [costBreakdowns, setCostBreakdowns] = useState<Record<string, FeatureCostBreakdown>>({});
   const [expandedMarkdown, setExpandedMarkdown] = useState<string | null>(null);
-  const [maintainers, setMaintainers] = useState<ProjectMaintainer[]>([]);
 
   useEffect(() => {
     load();
@@ -42,22 +44,10 @@ export default function ProjectDetail() {
       // Use the resolved project_id (ULID) so activity lookup hits the right records
       const acts = await api.getProjectActivity(p.project_id);
       setActivity(acts);
-      const ms = await api.getMaintainers(p.project_id);
-      setMaintainers(ms);
     } catch (e) {
       setError(String(e));
     } finally {
       setLoading(false);
-    }
-  }
-
-  async function loadMaintainers() {
-    if (!project) return;
-    try {
-      const ms = await api.getMaintainers(project.project_id);
-      setMaintainers(ms);
-    } catch {
-      // ignore
     }
   }
 
@@ -123,7 +113,7 @@ if (loading) return <div className="text-lcars-muted font-mono text-sm animate-p
     { key: "features", label: "FEATURES" },
     { key: "tickets", label: "TICKETS" },
     { key: "activity", label: "RECENT ACTIVITY" },
-    { key: "maintainer", label: "MAINTAINER" },
+    { key: "orders", label: "ORDERS" },
   ];
 
   return (
@@ -345,13 +335,7 @@ if (loading) return <div className="text-lcars-muted font-mono text-sm animate-p
         </div>
       )}
 
-      {tab === "maintainer" && (
-        <MaintainerTab
-          projectId={p.project_id}
-          maintainers={maintainers}
-          onRefresh={loadMaintainers}
-        />
-      )}
+      {tab === "orders" && <ProjectOrders key={p.project_id} projectId={p.project_id} />}
 
     </div>
   );

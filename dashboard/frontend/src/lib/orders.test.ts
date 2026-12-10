@@ -5,6 +5,7 @@ import {
   isDirty,
   isFormValid,
   listOrders,
+  newOrderForm,
   pickProject,
   recordEdits,
   resultLabel,
@@ -159,6 +160,15 @@ describe("form", () => {
       run_at: "2027-01-01T09:00",
       prompt: "changed elsewhere",
     });
+  });
+
+  it("a new order can start on a project without looking edited", () => {
+    const projects = [{ project_id: "p1", discord_channel_id: "c1" }] as Project[];
+    const base = newOrderForm("p1", projects);
+    expect(base).toMatchObject({ project_id: "p1", discord_channel_id: "c1" });
+    expect(newOrderForm(null, projects)).toEqual(EMPTY_FORM);
+    expect(isDirty(base, undefined, base)).toBe(false);
+    expect(isDirty({ ...base, name: "x" }, undefined, base)).toBe(true);
   });
 
   it("picking a project fills or clears its thread but keeps a custom channel", () => {
