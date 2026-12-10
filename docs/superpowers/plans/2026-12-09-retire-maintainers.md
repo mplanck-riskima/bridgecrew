@@ -110,7 +110,7 @@ newOrderForm(projectId: string | null, projects: Project[]): OrderForm          
 
 ### GATE: stop here
 
-Hand over to the owner: the branch name, the commands (`python migrate_maintainers_to_orders.py --dry-run`, then without the flag, from `dashboard/backend` with `MONGODB_URI` set), and "restart the backend afterwards". Merge and push only if they ask. **Stage 2 starts only when the owner says the migrated orders look right and no maintainer was reported as skipped** (or they have dealt with those).
+Hand over to the owner: the branch name, the commands (`python migrate_maintainers_to_orders.py --dry-run`, then without the flag, from `dashboard/backend` with `MONGODB_URI` set), "restart the backend afterwards" (any order edit in the dashboard also reloads the scheduler), and the warning that maintainer posts are ignored by the bot today, so the new orders will really run. Merge and push only if they ask. **Stage 2 starts only when the owner says the migrated orders look right and no maintainer was reported as skipped** (or they have dealt with those).
 
 ---
 

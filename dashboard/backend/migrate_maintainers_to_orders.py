@@ -125,6 +125,10 @@ def main(argv: list[str] | None = None) -> int:
           f"{counts['already-migrated']} already migrated, {counts['skipped']} skipped")
     if counts["skipped"]:
         print("Skipped maintainers are still enabled and unchanged: fix their project's channel and re-run.")
+    if counts["created"]:
+        print("NOTE: the bot ignores maintainer posts today (they end in [scheduled-order], not [order]), "
+              "so maintainers may not have been doing anything. The new orders WILL run on their schedule "
+              "once the backend reloads: pause any you are not ready for.")
     if not args.dry_run and counts["created"]:
         print("Restart the dashboard backend so the scheduler loads the new orders.")
     return 0
