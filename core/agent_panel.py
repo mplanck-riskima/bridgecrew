@@ -6,10 +6,11 @@ channel when the main response has pushed it too far up.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import discord
@@ -19,7 +20,8 @@ from models.session import StreamEvent
 
 log = logging.getLogger(__name__)
 
-EDIT_MIN_SECS = 1.0            # minimum gap between panel edits
+EDIT_MIN_SECS = 3.0            # minimum gap between panel edits (the elapsed timer changes every second)
+LOG_FLUSH_SECS = 5.0           # minimum gap between batched tool-log posts into an agent thread
 REPOST_MIN_SECS = 20.0         # minimum gap between reposts
 REPOST_AFTER_MESSAGES = 5      # messages posted below the panel before it is reposted
 NAME_LIMIT = 60
@@ -50,6 +52,8 @@ class AgentState:
     result: str = ""
     thread: "discord.Thread | None" = None
     escalated: bool = False   # thread creation attempted (success or failure) — never retried
+    log_buffer: list[str] = field(default_factory=list)   # tool lines awaiting a batched thread post
+    last_log_flush: float = 0.0
 
 
 def _mmss(secs: float) -> str:
@@ -75,9 +79,36 @@ class AgentPanel:
         self._post_total = 0       # streamer message count when the panel was last posted
         self._last_total = 0       # most recent streamer message count seen by tick()
         self._frozen = False
+        # handle() (run loop), tick() (timer task) and freeze() (run end) all do
+        # Discord I/O; serializing them prevents stale reposts and orphaned threads.
+        self._lock = asyncio.Lock()
+
+    # ── public API: never raises — the panel is best-effort and must not fail a run ──
+    async def handle(self, event: StreamEvent) -> None:
+        async with self._lock:
+            try:
+                await self._handle(event)
+            except Exception:
+                log.exception("Agent panel handle failed")
+
+    async def tick(self, total_messages: int) -> None:
+        """Called periodically with the streamer's total message count."""
+        async with self._lock:
+            try:
+                await self._tick(total_messages)
+            except Exception:
+                log.exception("Agent panel tick failed")
+
+    async def freeze(self) -> None:
+        """Mark unfinished agents interrupted and write the final summary."""
+        async with self._lock:
+            try:
+                await self._freeze()
+            except Exception:
+                log.exception("Agent panel freeze failed")
 
     # ── state ────────────────────────────────────────────────────────────
-    async def handle(self, event: StreamEvent) -> None:
+    async def _handle(self, event: StreamEvent) -> None:
         if self._frozen or not event.type.startswith("agent_") or not event.agent_id:
             return
         now = self._clock()
@@ -97,8 +128,9 @@ class AgentPanel:
             if event.tool_name:
                 state.tool_name = event.tool_name
             await self._maybe_escalate(state)
-            if state.thread is not None and event.tool_name:
-                await self._thread_send(state, f"🔧 {event.tool_name} (#{state.tool_count})")
+            if event.tool_name:
+                # Buffered: flushed in batches by tick() so a busy agent can't stall the run loop.
+                state.log_buffer.append(f"🔧 {event.tool_name} (#{state.tool_count})")
         elif event.type == "agent_end":
             state.status = "failed" if event.content.startswith("ERROR: ") else "done"
             state.duration_ms = event.duration_ms
@@ -163,7 +195,7 @@ class AgentPanel:
         text = self.render()
         try:
             new = await discord_retry(self._channel.send(text))
-        except discord.HTTPException as exc:
+        except Exception as exc:
             log.warning("Agent panel send failed: %s", exc)
             return
         old, self._message = self._message, new
@@ -174,7 +206,7 @@ class AgentPanel:
         if old is not None:
             try:
                 await old.delete()
-            except discord.HTTPException:
+            except Exception:
                 pass
 
     async def _edit(self, text: str) -> None:
@@ -182,20 +214,25 @@ class AgentPanel:
             return
         try:
             await discord_retry(self._message.edit(content=text))
-        except discord.HTTPException as exc:
+        except Exception as exc:
             log.warning("Agent panel edit failed: %s", exc)
             return
         self._last_text = text
         self._last_edit = self._clock()
 
-    async def tick(self, total_messages: int) -> None:
-        """Called periodically with the streamer's total message count."""
+    async def _tick(self, total_messages: int) -> None:
         self._last_total = total_messages
-        if self._frozen or self._message is None:
+        if self._frozen:
             return
+        if self._message is None:
+            if self.agents:
+                await self._ensure_posted()      # an earlier post failed — try again
+            if self._message is None:
+                return
         for state in list(self.agents.values()):
             if state.status == "running":
                 await self._maybe_escalate(state)
+            await self._flush_log(state)
         now = self._clock()
         buried = total_messages - self._post_total >= REPOST_AFTER_MESSAGES
         if buried and now - self._last_post >= REPOST_MIN_SECS:
@@ -205,18 +242,16 @@ class AgentPanel:
         if text != self._last_text and now - self._last_edit >= EDIT_MIN_SECS:
             await self._edit(text)
 
-    async def freeze(self) -> None:
-        """Mark unfinished agents interrupted and write the final summary."""
+    async def _freeze(self) -> None:
         if self._frozen:
             return
         self._frozen = True
-        if self._message is None:
-            return
         for a in self.agents.values():
             if a.status == "running":
                 a.status = "interrupted"
                 await self._close_thread(a, "interrupted — the run ended before this agent reported")
-        await self._edit(self.render())
+        if self._message is not None:
+            await self._edit(self.render())
 
     # ── thread escalation ────────────────────────────────────────────────
     def _should_escalate(self, a: AgentState) -> bool:
@@ -236,9 +271,10 @@ class AgentPanel:
                 type=discord.ChannelType.public_thread,
                 auto_archive_duration=THREAD_ARCHIVE_MINUTES,
             ))
-        except (discord.HTTPException, AttributeError) as exc:
+        except Exception as exc:
             log.warning("Could not create sub-agent thread for %r: %s", a.name, exc)
             return
+        a.last_log_flush = self._clock()
         await self._thread_send(a, f"Live log for sub-agent **{a.name}**")
 
     async def _thread_send(self, a: AgentState, text: str) -> None:
@@ -246,15 +282,29 @@ class AgentPanel:
             return
         try:
             await discord_retry(a.thread.send(text[:CHAR_LIMIT]))
-        except discord.HTTPException as exc:
+        except Exception as exc:
             log.warning("Sub-agent thread send failed: %s", exc)
 
     async def _close_thread(self, a: AgentState, result: str) -> None:
         """Post the agent's result in its thread and archive it."""
         if a.thread is None:
             return
-        await self._thread_send(a, result or "(no result)")
+        buffered = "\n".join(a.log_buffer)
+        a.log_buffer.clear()
+        await self._thread_send(a, (buffered + "\n\n" if buffered else "") + (result or "(no result)"))
         try:
             await discord_retry(a.thread.edit(archived=True))
-        except discord.HTTPException as exc:
+        except Exception as exc:
             log.warning("Sub-agent thread archive failed: %s", exc)
+
+    async def _flush_log(self, a: AgentState) -> None:
+        """Post an agent's buffered tool lines to its thread as one message."""
+        if a.thread is None or not a.log_buffer:
+            return
+        now = self._clock()
+        if now - a.last_log_flush < LOG_FLUSH_SECS:
+            return
+        text = "\n".join(a.log_buffer)
+        a.log_buffer.clear()
+        a.last_log_flush = now
+        await self._thread_send(a, text)

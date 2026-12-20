@@ -114,17 +114,17 @@ async def test_first_agent_start_posts_message(panel, channel):
     assert channel.send.await_count == 1
 
 
-async def test_edit_throttled_to_one_per_second(panel, channel, clock):
+async def test_edit_throttled_to_one_per_three_seconds(panel, channel, clock):
     await panel.handle(start(1))
     msg = channel.sent[0]
     await panel.handle(progress(1, "Read", 1))
     await panel.tick(0)
     assert msg.edit.await_count == 1          # first change goes out
     await panel.handle(progress(1, "Grep", 2))
-    clock.advance(0.5)
+    clock.advance(2.0)
     await panel.tick(0)
     assert msg.edit.await_count == 1          # throttled
-    clock.advance(0.6)
+    clock.advance(1.1)
     await panel.tick(0)
     assert msg.edit.await_count == 2
 
@@ -268,11 +268,17 @@ async def test_escalated_line_links_thread(esc_panel, thread):
     assert "<#77>" in esc_panel.render()
 
 
-async def test_progress_is_logged_to_thread(esc_panel, thread):
+async def test_progress_is_logged_to_thread_in_batches(esc_panel, thread, clock):
     await esc_panel.handle(start(1, "bg", background=True))
+    thread.send.reset_mock()
     await esc_panel.handle(progress(1, "Grep", 2))
-    sent = " ".join(str(c.args[0]) for c in thread.send.await_args_list)
-    assert "Grep" in sent
+    await esc_panel.handle(progress(1, "Read", 3))
+    assert thread.send.await_count == 0        # handle() does no per-tool I/O
+    clock.advance(6)
+    await esc_panel.tick(0)
+    assert thread.send.await_count == 1        # one batched message
+    sent = str(thread.send.await_args.args[0])
+    assert "Grep" in sent and "Read" in sent
 
 
 async def test_end_posts_result_then_archives_thread(esc_panel, thread):
@@ -292,3 +298,88 @@ async def test_freeze_archives_threads_of_interrupted_agents(esc_panel, thread):
     await esc_panel.handle(start(1, "bg", background=True))
     await esc_panel.freeze()
     thread.edit.assert_awaited_with(archived=True)
+
+
+# ── review fixes: panel must never break a run, and I/O must be serialized ──
+
+import asyncio  # noqa: E402
+
+
+async def test_handle_never_raises_when_discord_fails(panel, channel):
+    channel.send.side_effect = RuntimeError("cannot reuse already awaited coroutine")
+    await panel.handle(start(1))                       # must not raise
+    await panel.handle(end(1))
+
+
+async def test_tick_and_freeze_never_raise_when_edit_fails(panel, channel, clock):
+    await panel.handle(start(1))
+    channel.sent[0].edit.side_effect = RuntimeError("boom")
+    await panel.handle(progress(1, "Read", 1))
+    clock.advance(5)
+    await panel.tick(0)                                # must not raise
+    await panel.freeze()                               # must not raise
+
+
+async def test_thread_create_unexpected_error_does_not_raise(esc_panel, esc_channel):
+    esc_channel.parent.create_thread.side_effect = TypeError("forum signature")
+    await esc_panel.handle(start(1, "bg", background=True))
+    assert "⏳ bg" in esc_panel.render()
+
+
+async def test_freeze_waits_for_inflight_repost(panel, channel, clock):
+    await panel.handle(start(1, "slow"))
+    gate = asyncio.Event()
+    original = channel.send.side_effect
+
+    async def _slow_send(content=None, **kw):
+        await gate.wait()
+        return await original(content, **kw)
+
+    channel.send.side_effect = _slow_send
+    clock.advance(25)
+    tick_task = asyncio.create_task(panel.tick(5))     # starts a repost, blocks on send
+    await asyncio.sleep(0)
+    freeze_task = asyncio.create_task(panel.freeze())
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(tick_task, freeze_task)
+    live = [m for m in channel.sent if not m.delete.await_count]
+    assert len(live) == 1
+    assert "interrupted" in live[0].edit.await_args.kwargs["content"]
+    assert "⏳" not in live[0].edit.await_args.kwargs["content"]
+
+
+async def test_end_during_thread_creation_still_archives_thread(esc_panel, esc_channel, thread, clock):
+    await esc_panel.handle(start(1, "slow"))
+    gate = asyncio.Event()
+
+    async def _slow_create(**kw):
+        await gate.wait()
+        return thread
+
+    esc_channel.parent.create_thread.side_effect = _slow_create
+    clock.advance(130)
+    tick_task = asyncio.create_task(esc_panel.tick(0))  # escalation in flight
+    await asyncio.sleep(0)
+    end_task = asyncio.create_task(esc_panel.handle(end(1, "report")))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(tick_task, end_task)
+    thread.edit.assert_awaited_with(archived=True)
+
+
+async def test_freeze_closes_threads_even_if_panel_post_failed(esc_panel, esc_channel, thread):
+    esc_channel.send.side_effect = discord.HTTPException(MagicMock(status=500), "nope")
+    await esc_panel.handle(start(1, "bg", background=True))
+    await esc_panel.freeze()
+    thread.edit.assert_awaited_with(archived=True)
+
+
+async def test_tick_retries_post_when_first_post_failed(panel, channel):
+    original = channel.send.side_effect
+    channel.send.side_effect = discord.HTTPException(MagicMock(status=500), "nope")
+    await panel.handle(start(1))
+    assert not channel.sent
+    channel.send.side_effect = original
+    await panel.tick(0)
+    assert len(channel.sent) == 1
