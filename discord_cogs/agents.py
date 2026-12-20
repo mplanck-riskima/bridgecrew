@@ -524,6 +524,44 @@ class AgentCog(commands.Cog):
         else:
             await self._reply(interaction, f"Agent `{agent.name}` closed.")
 
+    @app_commands.command(name="kill-agents", description="Close and archive every active agent of this project")
+    @captains_only()
+    async def kill_agents(self, interaction: discord.Interaction) -> None:
+        project, _ = self._resolve_project(interaction.channel)
+        if project is None:
+            await interaction.response.send_message(
+                "Use `/kill-agents` inside a project thread (or one of its agent threads).", ephemeral=True)
+            return
+        agents = sorted((a for a in self.bot.project_manager.agents_for_project(project.name)
+                         if a.status == "active"), key=lambda a: a.created_at)
+        if not agents:
+            await interaction.response.send_message(
+                f"No active agents in `{project.name}`.", ephemeral=True)
+            return
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.HTTPException as e:
+            log.warning("Failed to defer /kill-agents: %s", e)
+
+        closed, kept, failed = [], [], []
+        for agent in agents:
+            try:
+                result = await self.close_agent(agent)
+            except Exception as e:
+                log.exception("/kill-agents: closing %s failed", agent.name)
+                failed.append(f"`{agent.name}` ({e})")
+                continue
+            (kept if result == "kept-dirty" else closed).append(f"`{agent.name}`")
+
+        lines = [f"Closed {len(closed)} of {len(agents)} agents in `{project.name}`"
+                 + (f": {', '.join(closed)}." if closed else ".")]
+        if kept:
+            lines.append(f"Kept open (worktree has uncommitted changes; commit or discard, then re-run): "
+                         f"{', '.join(kept)}.")
+        if failed:
+            lines.append(f"Failed: {', '.join(failed)}.")
+        await self._reply(interaction, "\n".join(lines))
+
     # ── /list-agents ───────────────────────────────────────────────────────────
 
     def _activity(self, thread_id: int) -> str:
