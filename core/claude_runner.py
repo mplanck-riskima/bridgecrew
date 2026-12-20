@@ -311,6 +311,9 @@ class ClaudeRunner:
         # Rate-limit info from rate_limit_event(s) — keyed by rateLimitType.
         # Multiple events may arrive (e.g. one daily, one weekly).
         rate_limits: dict[str, dict] = {}  # rateLimitType -> {resets_at, limit, remaining}
+        # tool_use ids of sub-agents seen in task_started (so a sub-agent's own
+        # local_bash task events are not mistaken for agents).
+        agent_ids: set[str] = set()
 
         while True:
             chunk = await proc.stdout.read(4096)
@@ -367,7 +370,7 @@ class ClaudeRunner:
                             "remaining": info.get("tokensRemaining"),
                         }
 
-                for event in self._parse_line(data, has_emitted_text, last_turn_input, rate_limits, last_known_model):
+                for event in self._parse_line(data, has_emitted_text, last_turn_input, rate_limits, last_known_model, agent_ids):
                     if event.type == "text" and event.content.strip():
                         has_emitted_text = True
                     yield event
@@ -379,11 +382,57 @@ class ClaudeRunner:
             except json.JSONDecodeError:
                 log.warning("Skipping malformed JSON line: %s", buffer[:200])
                 return
-            for event in self._parse_line(data, has_emitted_text, last_turn_input, rate_limits, last_known_model):
+            for event in self._parse_line(data, has_emitted_text, last_turn_input, rate_limits, last_known_model, agent_ids):
                 yield event
 
-    def _parse_line(self, data: dict, has_emitted_text: bool = False, last_turn_input: int = 0, rate_limits: dict | None = None, last_known_model: str = "") -> list[StreamEvent]:
+    @staticmethod
+    def _parse_system(data: dict, agent_ids: set[str]) -> list[StreamEvent]:
+        """Turn system task_started/task_progress/task_notification into agent_* events."""
+        subtype = data.get("subtype")
+        tool_use_id = data.get("tool_use_id")
+        if not tool_use_id:
+            return []
+        usage = data.get("usage") or {}
+        if subtype == "task_started":
+            if data.get("task_type", "local_agent") != "local_agent":
+                return []
+            agent_ids.add(tool_use_id)
+            return [StreamEvent(
+                type="agent_start", content=data.get("description", ""),
+                agent_id=tool_use_id, agent_name=data.get("description", ""),
+                background=bool(data.get("is_backgrounded")),
+            )]
+        if tool_use_id not in agent_ids:
+            return []
+        if subtype == "task_progress":
+            return [StreamEvent(
+                type="agent_progress", agent_id=tool_use_id,
+                tool_name=data.get("last_tool_name"),
+                tool_count=usage.get("tool_uses"), duration_ms=usage.get("duration_ms"),
+            )]
+        if subtype == "task_notification":
+            summary = (data.get("summary") or "")[:300]
+            if data.get("status") != "completed":
+                summary = f"ERROR: {summary}"
+            return [StreamEvent(
+                type="agent_end", content=summary, agent_id=tool_use_id,
+                tool_count=usage.get("tool_uses"), duration_ms=usage.get("duration_ms"),
+            )]
+        return []
+
+    def _parse_line(self, data: dict, has_emitted_text: bool = False, last_turn_input: int = 0, rate_limits: dict | None = None, last_known_model: str = "", agent_ids: set[str] | None = None) -> list[StreamEvent]:
         msg_type = data.get("type", "")
+        if agent_ids is None:
+            agent_ids = set()
+
+        # Sub-agent traffic (assistant/user turns inside an Agent call) carries
+        # parent_tool_use_id. Its activity is reported via system task_* events,
+        # and its text must never be appended to the main response.
+        if data.get("parent_tool_use_id") and msg_type in ("assistant", "user", "content_block_delta"):
+            return []
+
+        if msg_type == "system":
+            return self._parse_system(data, agent_ids)
 
         # Handle assistant messages (CLI stream-json format)
         if msg_type == "assistant":
