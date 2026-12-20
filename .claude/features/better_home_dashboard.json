@@ -1,0 +1,21 @@
+{
+  "name": "better-home-dashboard",
+  "status": "completed",
+  "session_id": "86aca09e-3c5c-4519-8d6b-b2195aac2eae",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "86aca09e-3c5c-4519-8d6b-b2195aac2eae",
+      "session_start": "2026-12-06T20:03:39.759414+00:00",
+      "source": "rest",
+      "status": "completed"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-12-06T20:03:39.759414+00:00",
+  "completed_at": "2026-12-06T21:53:56.253606+00:00",
+  "total_cost_usd": 5.913213599999998,
+  "total_input_tokens": 2608074,
+  "total_output_tokens": 717887,
+  "prompt_count": 14
+}

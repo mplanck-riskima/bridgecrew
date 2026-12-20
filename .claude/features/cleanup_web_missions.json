@@ -1,0 +1,28 @@
+{
+  "name": "cleanup-web-missions",
+  "status": "suspended",
+  "session_id": "e2a76e2b-1b5d-48b4-bfdc-ac0d03675eec",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "e2a76e2b-1b5d-48b4-bfdc-ac0d03675eec",
+      "session_start": "2026-12-06T22:00:52.727446+00:00",
+      "source": "rest",
+      "status": "suspended"
+    }
+  ],
+  "milestones": [
+    {
+      "timestamp": "2026-12-06T22:01:52.836182+00:00",
+      "session_id": "e2a76e2b-1b5d-48b4-bfdc-ac0d03675eec",
+      "text": "Root cause: /archive-project and sync's removed-folder path never set dashboard project status to archived, so the Missions page keeps showing them."
+    }
+  ],
+  "started_at": "2026-12-06T22:00:52.727446+00:00",
+  "completed_at": null,
+  "total_cost_usd": 0.6521593000000001,
+  "total_input_tokens": 462358,
+  "total_output_tokens": 61585,
+  "prompt_count": 4,
+  "suspended_at": "2026-12-15T07:15:48.031617+00:00"
+}

@@ -1,7 +1,7 @@
 {
   "name": "notice-endpoint",
-  "status": "suspended",
-  "session_id": "fd2320b3-2208-486a-9750-582c52ceaa4a",
+  "status": "active",
+  "session_id": "c9ad96e4-13d1-42ba-ae38-4533888e7270",
   "description": "",
   "sessions": [
     {
@@ -16,6 +16,19 @@
       "session_start": "2026-12-06T01:59:23.351201+00:00",
       "source": "rest",
       "status": "suspended"
+    },
+    {
+      "session_id": "339344899077",
+      "session_start": "2026-12-15T07:15:48.034496+00:00",
+      "source": "cli",
+      "status": "abandoned",
+      "abandoned_at": "2026-12-17T19:28:13.245659+00:00"
+    },
+    {
+      "session_id": "c9ad96e4-13d1-42ba-ae38-4533888e7270",
+      "session_start": "2026-12-17T19:28:27.098276+00:00",
+      "source": "rest",
+      "status": "active"
     }
   ],
   "milestones": [
@@ -27,9 +40,8 @@
   ],
   "started_at": "2026-12-06T00:44:59.256438+00:00",
   "completed_at": null,
-  "total_cost_usd": 0.5659571,
-  "total_input_tokens": 526429,
-  "total_output_tokens": 45024,
-  "prompt_count": 7,
-  "suspended_at": "2026-12-06T08:20:47.157962+00:00"
+  "total_cost_usd": 1.4109557000000001,
+  "total_input_tokens": 793538,
+  "total_output_tokens": 73779,
+  "prompt_count": 10
 }

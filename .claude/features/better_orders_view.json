@@ -1,0 +1,22 @@
+{
+  "name": "better-orders-view",
+  "status": "suspended",
+  "session_id": "8fb5a257-2182-41bf-81fd-a7e651d64f6c",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "8fb5a257-2182-41bf-81fd-a7e651d64f6c",
+      "session_start": "2026-12-06T21:54:47.297877+00:00",
+      "source": "rest",
+      "status": "suspended"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-12-06T21:54:47.297877+00:00",
+  "completed_at": null,
+  "total_cost_usd": 8.192754299999997,
+  "total_input_tokens": 2893666,
+  "total_output_tokens": 707449,
+  "prompt_count": 14,
+  "suspended_at": "2026-12-15T07:15:48.025687+00:00"
+}
