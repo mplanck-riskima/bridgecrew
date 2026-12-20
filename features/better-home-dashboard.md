@@ -1,21 +1,22 @@
 # better-home-dashboard
 
-The dashboard home now shows what needs the owner, then recent ticket activity, then upcoming orders. Costs and the project roster stay on their own pages.
+**Started:** 2026-12-06  
+**Completed:** 2026-12-06  
+**Cost:** $5.9132
 
-## The page
-- **Waiting on you / Needs action:** tickets waiting on the owner, reply drafts awaiting approval (approve in Discord), uncertain or stuck replies, WhatsApp tickets never sent to an agent, and failed, missed or skipped orders.
-- **Waiting on you / Backlog:** every backlog ticket.
-- **Recent ticket activity:** last 7 days, grouped by project and feature.
-- **Upcoming orders:** next run per order, from the scheduler (`next_run_at` on `GET /api/orders`).
+## Summary
 
-The rules live in `dashboard/frontend/src/lib/home.ts`.
+The dashboard home now leads with what is waiting on the owner (Needs action, then every backlog ticket), followed by recent ticket activity grouped by project and feature, and upcoming orders. Cost panels and the project roster were removed from the home page. Merged and pushed to main (d00425f); the Railway deploy was not verified.
 
-## Ticket features
-Tickets have an optional `feature_name`: set by `/create-ticket` from the thread, by the new-ticket form or ticket panel, or by an agent (`update_ticket(feature_name=...)`). Working a ticket runs the order under that feature.
+Also delivered:
+- Tickets have an optional feature_name (API, /create-ticket, UI picker, MCP tools); working a ticket runs under it. Orders ignore a named feature that is completed or held by an agent thread.
+- GET /api/orders reports next_run_at from the scheduler.
+- POST /api/ticket-intake lets outside systems file backlog tickets with their own TICKET_API_KEY; never auto-dispatched, repeats merged by source + external_ref, text flagged as untrusted.
+- /model works in the main channel with its own saved model.
+- Fixed cron weekdays firing a day late: they now follow standard cron (0 or 7 = Sunday) for orders and maintainers.
 
-Orders (of any kind) now ignore a named feature that is completed or held by an agent thread, and run on the thread's current session instead.
+Key files: dashboard/frontend/src/lib/home.ts (inclusion and sorting rules), src/pages/Dashboard.tsx, src/components/home/, dashboard/backend/app/routers/ticket_intake.py, app/tickets.py, app/scheduler.py, discord_cogs/{claude_prompt,tickets,status}.py, orders_mcp_server.py. Design and plan are in docs/superpowers/.
 
-## Deploy
-Restart the bot after the dashboard is deployed.
+Design decisions: tickets get a feature only when it is known (no auto-classification or backfill); the page is assembled in the browser from existing feeds; no reply or draft-approval controls in the dashboard; intake is backlog-only and its key cannot read anything.
 
-Design: `docs/superpowers/specs/2026-12-06-better-home-dashboard-design.md`
+Open items: set TICKET_API_KEY in Railway to enable intake; restart the bot after deploy; revisit any schedule that was adjusted to work around the weekday bug; 6 older backend auth/maintainer tests still fail.
