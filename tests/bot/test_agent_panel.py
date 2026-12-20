@@ -184,3 +184,111 @@ async def test_freeze_marks_unfinished_interrupted(panel, channel):
 async def test_freeze_without_agents_posts_nothing(panel, channel):
     await panel.freeze()
     assert channel.send.await_count == 0
+
+
+# ── Task 4: thread escalation and cleanup ────────────────────────────────
+
+import discord  # noqa: E402
+
+
+def make_thread(tid: int = 77):
+    t = MagicMock()
+    t.id = tid
+    t.mention = f"<#{tid}>"
+    t.send = AsyncMock()
+    t.edit = AsyncMock()
+    return t
+
+
+@pytest.fixture
+def thread():
+    return make_thread()
+
+
+@pytest.fixture
+def esc_channel(channel, thread):
+    channel.parent = MagicMock()
+    channel.parent.create_thread = AsyncMock(return_value=thread)
+    return channel
+
+
+@pytest.fixture
+def esc_panel(esc_channel, clock):
+    return AgentPanel(esc_channel, clock=clock, thread_secs=120, thread_tools=25)
+
+
+async def test_short_agent_never_gets_thread(esc_panel, esc_channel, clock):
+    await esc_panel.handle(start(1))
+    await esc_panel.handle(progress(1, "Read", 3))
+    clock.advance(60)
+    await esc_panel.tick(0)
+    await esc_panel.handle(end(1))
+    assert esc_channel.parent.create_thread.await_count == 0
+
+
+async def test_escalates_after_time_threshold(esc_panel, esc_channel, clock):
+    await esc_panel.handle(start(1, "slow-one"))
+    clock.advance(121)
+    await esc_panel.tick(0)
+    assert esc_channel.parent.create_thread.await_count == 1
+    kw = esc_channel.parent.create_thread.await_args.kwargs
+    assert kw["name"] == "subagent: slow-one"
+    assert kw["auto_archive_duration"] == 60
+    assert kw["type"] == discord.ChannelType.public_thread
+    await esc_panel.tick(0)
+    assert esc_channel.parent.create_thread.await_count == 1   # only once
+
+
+async def test_escalates_after_tool_threshold(esc_panel, esc_channel):
+    await esc_panel.handle(start(1))
+    await esc_panel.handle(progress(1, "Read", 24))
+    assert esc_channel.parent.create_thread.await_count == 0
+    await esc_panel.handle(progress(1, "Read", 25))
+    assert esc_channel.parent.create_thread.await_count == 1
+
+
+async def test_background_escalates_immediately(esc_panel, esc_channel):
+    await esc_panel.handle(start(1, "bg", background=True))
+    assert esc_channel.parent.create_thread.await_count == 1
+
+
+async def test_thread_create_failure_keeps_agent_in_panel(esc_panel, esc_channel, clock):
+    esc_channel.parent.create_thread.side_effect = discord.HTTPException(MagicMock(status=500), "nope")
+    await esc_panel.handle(start(1, "bg", background=True))
+    clock.advance(200)
+    await esc_panel.tick(0)
+    assert esc_channel.parent.create_thread.await_count == 1   # not retried
+    assert "⏳ bg" in esc_panel.render()
+    await esc_panel.handle(end(1))
+    assert "✅ bg" in esc_panel.render()
+
+
+async def test_escalated_line_links_thread(esc_panel, thread):
+    await esc_panel.handle(start(1, "bg", background=True))
+    assert "<#77>" in esc_panel.render()
+
+
+async def test_progress_is_logged_to_thread(esc_panel, thread):
+    await esc_panel.handle(start(1, "bg", background=True))
+    await esc_panel.handle(progress(1, "Grep", 2))
+    sent = " ".join(str(c.args[0]) for c in thread.send.await_args_list)
+    assert "Grep" in sent
+
+
+async def test_end_posts_result_then_archives_thread(esc_panel, thread):
+    order = MagicMock()
+    order.attach_mock(thread.send, "send")
+    order.attach_mock(thread.edit, "edit")
+    await esc_panel.handle(start(1, "bg", background=True))
+    order.reset_mock()
+    await esc_panel.handle(end(1, "the final report"))
+    names = [c[0] for c in order.mock_calls]
+    assert names == ["send", "edit"]
+    assert "the final report" in str(order.mock_calls[0])
+    thread.edit.assert_awaited_with(archived=True)
+
+
+async def test_freeze_archives_threads_of_interrupted_agents(esc_panel, thread):
+    await esc_panel.handle(start(1, "bg", background=True))
+    await esc_panel.freeze()
+    thread.edit.assert_awaited_with(archived=True)

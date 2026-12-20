@@ -90,3 +90,4 @@ The project includes a monitoring dashboard at `dashboard/` with a React fronten
 - **improved-status**: `/status` now shows real 5-hour, 7-day and 7-day Sonnet quota percentages with reset times, fed by persisted CLI `rate_limit_event`s and the statusline rate-limit file. See `features/improved-status.md`.
 - **better-home-dashboard**: The dashboard home leads with what needs the owner, then recent ticket activity by feature and upcoming orders; tickets carry an optional feature. See `features/better-home-dashboard.md`.
 - **ticket-intake**: `POST /api/ticket-intake` lets outside systems file backlog tickets with their own `TICKET_API_KEY`. See `features/ticket-intake.md`.
+- **subagent-visibility**: A live Discord panel of the sub-agents a run spawns (status, latest tool, duration), with heavy or background agents escalated to their own auto-archived thread, and sub-agent text no longer leaking into the main response. See `features/subagent-visibility.md`.

@@ -7,6 +7,7 @@ channel when the main response has pushed it too far up.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -22,6 +23,18 @@ EDIT_MIN_SECS = 1.0            # minimum gap between panel edits
 REPOST_MIN_SECS = 20.0         # minimum gap between reposts
 REPOST_AFTER_MESSAGES = 5      # messages posted below the panel before it is reposted
 NAME_LIMIT = 60
+THREAD_ARCHIVE_MINUTES = 60
+# Escalation thresholds (overridable with env vars): an agent that has run this
+# long, used this many tools, or is a background agent gets its own thread.
+DEFAULT_THREAD_SECS = 120
+DEFAULT_THREAD_TOOLS = 25
+
+
+def _env_num(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
 
 
 @dataclass
@@ -35,6 +48,8 @@ class AgentState:
     tool_count: int = 0
     duration_ms: int | None = None
     result: str = ""
+    thread: "discord.Thread | None" = None
+    escalated: bool = False   # thread creation attempted (success or failure) — never retried
 
 
 def _mmss(secs: float) -> str:
@@ -44,9 +59,14 @@ def _mmss(secs: float) -> str:
 
 class AgentPanel:
     def __init__(self, channel: discord.abc.Messageable,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 thread_secs: float | None = None, thread_tools: int | None = None) -> None:
         self._channel = channel
         self._clock = clock
+        self._thread_secs = thread_secs if thread_secs is not None else _env_num(
+            "SUBAGENT_THREAD_SECS", DEFAULT_THREAD_SECS)
+        self._thread_tools = thread_tools if thread_tools is not None else int(_env_num(
+            "SUBAGENT_THREAD_TOOLS", DEFAULT_THREAD_TOOLS))
         self.agents: dict[str, AgentState] = {}
         self._message: discord.Message | None = None
         self._last_text = ""
@@ -66,6 +86,7 @@ class AgentPanel:
                 agent_id=event.agent_id, name=event.agent_name or event.content or "agent",
                 background=event.background, started_at=now)
             await self._ensure_posted()
+            await self._maybe_escalate(self.agents[event.agent_id])
             return
         state = self.agents.get(event.agent_id)
         if state is None:
@@ -75,13 +96,21 @@ class AgentPanel:
         if event.type == "agent_progress":
             if event.tool_name:
                 state.tool_name = event.tool_name
+            await self._maybe_escalate(state)
+            if state.thread is not None and event.tool_name:
+                await self._thread_send(state, f"🔧 {event.tool_name} (#{state.tool_count})")
         elif event.type == "agent_end":
             state.status = "failed" if event.content.startswith("ERROR: ") else "done"
             state.duration_ms = event.duration_ms
             state.result = event.content
+            await self._close_thread(state, state.result)
 
     # ── rendering ────────────────────────────────────────────────────────
     def _line(self, a: AgentState) -> str:
+        link = f" → {a.thread.mention}" if a.thread is not None else ""
+        return self._status_text(a) + link
+
+    def _status_text(self, a: AgentState) -> str:
         name = a.name[:NAME_LIMIT]
         if a.status == "running":
             tool = f" · {a.tool_name}" if a.tool_name else ""
@@ -164,6 +193,9 @@ class AgentPanel:
         self._last_total = total_messages
         if self._frozen or self._message is None:
             return
+        for state in list(self.agents.values()):
+            if state.status == "running":
+                await self._maybe_escalate(state)
         now = self._clock()
         buried = total_messages - self._post_total >= REPOST_AFTER_MESSAGES
         if buried and now - self._last_post >= REPOST_MIN_SECS:
@@ -183,4 +215,46 @@ class AgentPanel:
         for a in self.agents.values():
             if a.status == "running":
                 a.status = "interrupted"
+                await self._close_thread(a, "interrupted — the run ended before this agent reported")
         await self._edit(self.render())
+
+    # ── thread escalation ────────────────────────────────────────────────
+    def _should_escalate(self, a: AgentState) -> bool:
+        return (a.background
+                or self._clock() - a.started_at >= self._thread_secs
+                or a.tool_count >= self._thread_tools)
+
+    async def _maybe_escalate(self, a: AgentState) -> None:
+        """Give a heavy agent its own thread. Tried at most once per agent."""
+        if a.escalated or a.status != "running" or not self._should_escalate(a):
+            return
+        a.escalated = True   # set before awaiting: handle() and tick() run concurrently
+        parent = getattr(self._channel, "parent", None) or self._channel
+        try:
+            a.thread = await discord_retry(parent.create_thread(
+                name=f"subagent: {a.name}"[:100],
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=THREAD_ARCHIVE_MINUTES,
+            ))
+        except (discord.HTTPException, AttributeError) as exc:
+            log.warning("Could not create sub-agent thread for %r: %s", a.name, exc)
+            return
+        await self._thread_send(a, f"Live log for sub-agent **{a.name}**")
+
+    async def _thread_send(self, a: AgentState, text: str) -> None:
+        if a.thread is None:
+            return
+        try:
+            await discord_retry(a.thread.send(text[:CHAR_LIMIT]))
+        except discord.HTTPException as exc:
+            log.warning("Sub-agent thread send failed: %s", exc)
+
+    async def _close_thread(self, a: AgentState, result: str) -> None:
+        """Post the agent's result in its thread and archive it."""
+        if a.thread is None:
+            return
+        await self._thread_send(a, result or "(no result)")
+        try:
+            await discord_retry(a.thread.edit(archived=True))
+        except discord.HTTPException as exc:
+            log.warning("Sub-agent thread archive failed: %s", exc)
