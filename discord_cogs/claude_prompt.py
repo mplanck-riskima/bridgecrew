@@ -9,6 +9,7 @@ from discord.ext import commands
 
 from core.agents import agent_feature_refusal, keep_sessions_kwargs, session_feature_kwargs, sync_agent_record
 from core.state import BOT_DIR
+from core.agent_panel import AgentPanel
 from core.discord_streamer import DiscordStreamer
 from core.state import update_project_state
 from core.usage_tracker import fmt_time_until
@@ -790,11 +791,18 @@ class ClaudePromptCog(commands.Cog):
         if initial_text:
             await streamer.feed(initial_text)
 
+        # Live panel of sub-agents spawned during this run
+        panel = AgentPanel(channel)
+
         # Create a background task to periodically flush the buffer
         async def tick_loop(s=streamer):
             while not s._finalized:
                 await asyncio.sleep(0.3)
                 await s.tick()
+                try:
+                    await panel.tick(len(s.all_messages))
+                except Exception:
+                    log.exception("Agent panel tick failed")
 
         tick_task = asyncio.create_task(tick_loop())
         full_response = []
@@ -823,6 +831,8 @@ class ClaudePromptCog(commands.Cog):
                     print(event.content, end="", flush=True)
                     full_response.append(event.content)
                     await streamer.feed(event.content)
+                elif event.type.startswith("agent_"):
+                    await panel.handle(event)
                 elif event.type == "cancelled":
                     print("\n[Cancelled]", flush=True)
                     await streamer.send_cancelled()
@@ -1027,6 +1037,8 @@ class ClaudePromptCog(commands.Cog):
                             f"{warning}"
                         )
 
+            await panel.freeze()
+
             # Extract markers from the full response text BEFORE finalize() so we can
             # strip them from streamer.current_text first.  finalize() calls
             # current_message.edit(content=current_text), and discord.py does NOT update
@@ -1124,6 +1136,7 @@ class ClaudePromptCog(commands.Cog):
             # Always clean up the stop button
             if not streamer._finalized:
                 await streamer.finalize()
+            await panel.freeze()
             tick_task.cancel()
             try:
                 await tick_task

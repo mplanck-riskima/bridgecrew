@@ -60,3 +60,10 @@ def fake_bot(tmp_path):
     bot.is_self_project = MagicMock(return_value=False)
 
     return bot, project, tmp_path
+
+
+def load_stream(name: str = "subagent_stream.jsonl") -> list[dict]:
+    """Load a captured stream-json fixture from tests/fixtures as parsed dicts."""
+    import json
+    path = Path(__file__).resolve().parent.parent / "fixtures" / name
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
