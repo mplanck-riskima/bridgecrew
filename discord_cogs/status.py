@@ -321,12 +321,26 @@ class StatusCog(commands.Cog):
             for mid, dname in matches[:25]
         ]
 
+    async def _reset_main_channel(self, interaction: discord.Interaction, channel) -> None:
+        """/reset-context in the main channel: drop its own session (no feature involved)."""
+        prompt_cog = self.bot.get_cog("ClaudePromptCog")
+        await interaction.response.send_message("Resetting context for the main channel...", ephemeral=True)
+        if prompt_cog and await prompt_cog.enqueue_reset_main_context(channel):
+            try:
+                await interaction.edit_original_response(
+                    content="Queued: Resetting context for the main channel — will run when current work completes.")
+            except discord.HTTPException:
+                pass
+
     @app_commands.command(name="reset-context", description="Reset the Claude session to start with a fresh context window")
     @captains_only()
     async def reset_context(self, interaction: discord.Interaction) -> None:
         channel = interaction.channel
         if not isinstance(channel, discord.Thread):
-            await interaction.response.send_message("Use this in a project thread.", ephemeral=True)
+            if channel.id == self.bot.project_manager.channel_id:
+                await self._reset_main_channel(interaction, channel)
+                return
+            await interaction.response.send_message("Use this in a project thread or the main channel.", ephemeral=True)
             return
 
         project = self.bot.project_manager.get_project_by_thread(channel.id)

@@ -13,6 +13,9 @@ from core.discord_streamer import DiscordStreamer
 from core.state import update_project_state
 from core.usage_tracker import fmt_time_until
 from discord import app_commands
+
+# State key (in the bot repo's state file) for the main channel's own Claude session
+MAIN_SESSION_KEY = "main_channel_session_id"
 from discord_cogs import has_captain_role, captains_only, REQUIRED_ROLE
 from models.agent import Agent
 from models.feature import Feature
@@ -227,7 +230,7 @@ class QueuedPrompt:
 @dataclass
 class QueuedFeatureOp:
     """A queued feature lifecycle operation (start/resume/complete)."""
-    op_type: str   # "start_init" | "complete"
+    op_type: str   # "start_init" | "complete" | "reset_context" | "reset_main_context"
     channel: object  # discord.Thread or discord.TextChannel
     project_dir: Path
     feature_name: str
@@ -542,6 +545,10 @@ class ClaudePromptCog(commands.Cog):
         prompt = self._strip_mention(message.content)
         voice_att = message.attachments[0] if message.flags.voice and message.attachments else None
 
+        # A bare mention with a .txt attached (Discord's long-paste file) means the file is the prompt
+        if not prompt and not voice_att and any(a.filename.lower().endswith(".txt") for a in message.attachments):
+            prompt = "Read the attached text file and treat its contents as my prompt."
+
         if not prompt and not voice_att:
             await message.channel.send("Send a prompt after mentioning me.")
             return
@@ -764,7 +771,8 @@ class ClaudePromptCog(commands.Cog):
                           is_scheduled: bool = False,
                           initial_text: str = "",
                           display_feature_name: str = "",
-                          agent_id: int | None = None) -> tuple[str | None, str | None, str]:
+                          agent_id: int | None = None,
+                          main_session: bool = False) -> tuple[str | None, str | None, str]:
         """Run Claude and stream to Discord. Returns (last_session_id, pending_question, response_text).
 
         project_dir: project root — used for state, token tracking, file security
@@ -837,7 +845,7 @@ class ClaudePromptCog(commands.Cog):
                         from core.state import update_project_state as _ups_result
                         def _apply_result(s: dict, _ev=event) -> None:
                             if _ev.session_id:
-                                s["default_session_id"] = _ev.session_id
+                                s[MAIN_SESSION_KEY if main_session else "default_session_id"] = _ev.session_id
                                 if agent_id is not None:
                                     sync_agent_record(s, session_id=_ev.session_id)
                             if _ev.model:
@@ -1420,6 +1428,8 @@ class ClaudePromptCog(commands.Cog):
         elif op.op_type == "reset_context":
             await self._reset_context_impl(op.channel, op.project_dir, op.feature_name, op.session_id,
                                            agent=op.agent)
+        elif op.op_type == "reset_main_context":
+            await self._reset_main_context_impl(op.channel)
 
     async def _enqueue_feature_op(self, op: QueuedFeatureOp) -> bool:
         """Enqueue a feature op, sending a queue notification if work is active. Returns True if queued.
@@ -1441,6 +1451,8 @@ class ClaudePromptCog(commands.Cog):
             if op.op_type == "start_init":
                 action_word = "Starting" if op.action == "start" else "Resuming"
                 op_desc = f"{action_word} feature **`{op.feature_name}`**"
+            elif op.op_type == "reset_main_context":
+                op_desc = "Resetting context"
             elif op.op_type == "reset_context":
                 op_desc = f"Resetting context for **`{op.feature_name}`**" if op.feature_name else "Resetting context"
             else:
@@ -1522,6 +1534,17 @@ class ClaudePromptCog(commands.Cog):
             agent=agent,
         )
         return await self._enqueue_feature_op(op)
+
+    async def enqueue_reset_main_context(self, channel) -> bool:
+        """Queue or immediately run a reset of the main channel's session. Returns True if queued."""
+        op = QueuedFeatureOp(op_type="reset_main_context", channel=channel, project_dir=BOT_DIR,
+                             feature_name="")
+        return await self._enqueue_feature_op(op)
+
+    async def _reset_main_context_impl(self, channel) -> None:
+        """Forget the main channel's Claude session (the bot repo's project thread keeps its own)."""
+        update_project_state(BOT_DIR, lambda s: s.pop(MAIN_SESSION_KEY, None))
+        await channel.send("Context reset. Fresh session will start on your next prompt.")
 
     async def _reset_context_impl(
         self,
@@ -1881,7 +1904,10 @@ class ClaudePromptCog(commands.Cog):
         scope_state = load_project_state(project_dir, agent_id) if agent_id is not None else state
         default_session_id = scope_state.get("default_session_id")
         preferred_model = scope_state.get("preferred_model")
-        if project is None:
+        main_session = project is None
+        if main_session:
+            # The main channel keeps its own session, separate from the bot repo's project thread
+            default_session_id = state.get(MAIN_SESSION_KEY)
             # Main channel's own choice; until set, it follows the bot repo's project model
             preferred_model = state.get("main_channel_model") or preferred_model
 
@@ -2184,6 +2210,7 @@ class ClaudePromptCog(commands.Cog):
             show_prompt_preview=False,
             is_scheduled=is_scheduled,
             agent_id=agent_id,
+            main_session=main_session,
             initial_text=f"*Processing queued prompt:* `{(prompt[:120] + '...') if len(prompt) > 120 else prompt}`\n\n" if item.was_queued else "",
         )
 
@@ -2278,6 +2305,7 @@ class ClaudePromptCog(commands.Cog):
                 guild=guild,
                 project_name=project_name,
                 agent_id=agent_id,
+                main_session=main_session,
             )
 
         # Clean up downloaded attachments
