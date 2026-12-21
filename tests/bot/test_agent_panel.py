@@ -44,8 +44,9 @@ def start(i: int, name: str | None = None, background: bool = False) -> StreamEv
                        agent_name=name or f"agent {i}", background=background)
 
 
-def progress(i: int, tool: str = "Bash", count: int = 1) -> StreamEvent:
-    return StreamEvent(type="agent_progress", agent_id=f"t{i}", tool_name=tool, tool_count=count)
+def progress(i: int, tool: str = "Bash", count: int = 1, desc: str = "") -> StreamEvent:
+    return StreamEvent(type="agent_progress", agent_id=f"t{i}", tool_name=tool,
+                       tool_count=count, content=desc)
 
 
 def end(i: int, text: str = "ok", count: int = 3, ms: int = 31000) -> StreamEvent:
@@ -195,7 +196,9 @@ def make_thread(tid: int = 77):
     t = MagicMock()
     t.id = tid
     t.mention = f"<#{tid}>"
-    t.send = AsyncMock()
+    t.log_message = MagicMock()
+    t.log_message.edit = AsyncMock()
+    t.send = AsyncMock(return_value=t.log_message)
     t.edit = AsyncMock()
     return t
 
@@ -268,17 +271,54 @@ async def test_escalated_line_links_thread(esc_panel, thread):
     assert "<#77>" in esc_panel.render()
 
 
-async def test_progress_is_logged_to_thread_in_batches(esc_panel, thread, clock):
+async def test_progress_updates_one_log_message_not_new_messages(esc_panel, thread, clock):
     await esc_panel.handle(start(1, "bg", background=True))
-    thread.send.reset_mock()
-    await esc_panel.handle(progress(1, "Grep", 2))
-    await esc_panel.handle(progress(1, "Read", 3))
-    assert thread.send.await_count == 0        # handle() does no per-tool I/O
+    assert thread.send.await_count == 1          # the header / log message
+    for n in range(1, 31):
+        await esc_panel.handle(progress(1, "Bash", n, f"Running step {n}"))
     clock.advance(6)
     await esc_panel.tick(0)
-    assert thread.send.await_count == 1        # one batched message
-    sent = str(thread.send.await_args.args[0])
-    assert "Grep" in sent and "Read" in sent
+    assert thread.send.await_count == 1          # still only the one message
+    text = thread.log_message.edit.await_args.kwargs["content"]
+    assert "Running step 30" in text
+    assert "Bash (#" not in text                 # descriptions, not bare tool names
+
+
+async def test_log_collapses_consecutive_repeats(esc_panel, thread, clock):
+    await esc_panel.handle(start(1, "bg", background=True))
+    for n in range(1, 6):
+        await esc_panel.handle(progress(1, "Bash", n, "Running pytest"))
+    await esc_panel.handle(progress(1, "Read", 6, "Reading foo.py"))
+    clock.advance(6)
+    await esc_panel.tick(0)
+    text = thread.log_message.edit.await_args.kwargs["content"]
+    assert text.count("Running pytest") == 1 and "×5" in text
+    assert "Reading foo.py" in text
+
+
+async def test_log_is_a_rolling_window_within_limit(esc_panel, thread, clock):
+    await esc_panel.handle(start(1, "bg", background=True))
+    for n in range(1, 61):
+        await esc_panel.handle(progress(1, "Bash", n, f"Running unique command number {n} " + "x" * 40))
+    clock.advance(6)
+    await esc_panel.tick(0)
+    text = thread.log_message.edit.await_args.kwargs["content"]
+    assert len(text) <= 1900
+    assert "number 60" in text and "number 1 " not in text
+
+
+async def test_panel_line_shows_description(esc_panel):
+    await esc_panel.handle(start(1, "explore-auth"))
+    await esc_panel.handle(progress(1, "Read", 1, "Reading auth/session.py"))
+    assert "Reading auth/session.py" in esc_panel.render()
+
+
+async def test_close_flushes_final_log_before_result(esc_panel, thread):
+    await esc_panel.handle(start(1, "bg", background=True))
+    await esc_panel.handle(progress(1, "Bash", 1, "Running last thing"))
+    await esc_panel.handle(end(1, "the report"))
+    assert "Running last thing" in thread.log_message.edit.await_args.kwargs["content"]
+    assert "the report" in str(thread.send.await_args.args[0])
 
 
 async def test_end_posts_result_then_archives_thread(esc_panel, thread):

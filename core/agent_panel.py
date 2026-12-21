@@ -21,7 +21,10 @@ from models.session import StreamEvent
 log = logging.getLogger(__name__)
 
 EDIT_MIN_SECS = 3.0            # minimum gap between panel edits (the elapsed timer changes every second)
-LOG_FLUSH_SECS = 5.0           # minimum gap between batched tool-log posts into an agent thread
+LOG_FLUSH_SECS = 5.0           # minimum gap between edits of an agent thread's log message
+LOG_MAX_ENTRIES = 80           # distinct log lines kept per agent
+LOG_LINE_LIMIT = 120           # characters kept per log line
+ACTIVITY_LIMIT = 40            # characters of the latest activity shown on the panel line
 REPOST_MIN_SECS = 20.0         # minimum gap between reposts
 REPOST_AFTER_MESSAGES = 5      # messages posted below the panel before it is reposted
 NAME_LIMIT = 60
@@ -52,7 +55,10 @@ class AgentState:
     result: str = ""
     thread: "discord.Thread | None" = None
     escalated: bool = False   # thread creation attempted (success or failure) — never retried
-    log_buffer: list[str] = field(default_factory=list)   # tool lines awaiting a batched thread post
+    activity: str = ""        # latest human description ("Running pytest"), else the tool name
+    log_entries: list[list] = field(default_factory=list)  # [text, repeat_count], oldest first
+    log_dirty: bool = False
+    log_message: "discord.Message | None" = None   # the one thread message edited in place
     last_log_flush: float = 0.0
 
 
@@ -127,10 +133,18 @@ class AgentPanel:
         if event.type == "agent_progress":
             if event.tool_name:
                 state.tool_name = event.tool_name
+            label = (event.content or event.tool_name or "").strip()
+            if label:
+                state.activity = label
+                # Buffered and collapsed: tick() edits one thread message from this,
+                # so a busy agent can't flood the thread or stall the run loop.
+                if state.log_entries and state.log_entries[-1][0] == label:
+                    state.log_entries[-1][1] += 1
+                else:
+                    state.log_entries.append([label, 1])
+                    del state.log_entries[:-LOG_MAX_ENTRIES]
+                state.log_dirty = True
             await self._maybe_escalate(state)
-            if event.tool_name:
-                # Buffered: flushed in batches by tick() so a busy agent can't stall the run loop.
-                state.log_buffer.append(f"🔧 {event.tool_name} (#{state.tool_count})")
         elif event.type == "agent_end":
             state.status = "failed" if event.content.startswith("ERROR: ") else "done"
             state.duration_ms = event.duration_ms
@@ -145,7 +159,8 @@ class AgentPanel:
     def _status_text(self, a: AgentState) -> str:
         name = a.name[:NAME_LIMIT]
         if a.status == "running":
-            tool = f" · {a.tool_name}" if a.tool_name else ""
+            doing = a.activity or a.tool_name
+            tool = f" · {doing[:ACTIVITY_LIMIT]}" if doing else ""
             return f"⏳ {name}{tool} · {_mmss(self._clock() - a.started_at)}"
         if a.status == "interrupted":
             return f"❌ {name} · interrupted"
@@ -275,36 +290,58 @@ class AgentPanel:
             log.warning("Could not create sub-agent thread for %r: %s", a.name, exc)
             return
         a.last_log_flush = self._clock()
-        await self._thread_send(a, f"Live log for sub-agent **{a.name}**")
+        a.log_message = await self._thread_send(a, self._log_text(a))
+        a.log_dirty = False
 
-    async def _thread_send(self, a: AgentState, text: str) -> None:
+    async def _thread_send(self, a: AgentState, text: str):
         if a.thread is None:
-            return
+            return None
         try:
-            await discord_retry(a.thread.send(text[:CHAR_LIMIT]))
+            return await discord_retry(a.thread.send(text[:CHAR_LIMIT]))
         except Exception as exc:
             log.warning("Sub-agent thread send failed: %s", exc)
+            return None
+
+    def _log_text(self, a: AgentState) -> str:
+        """The thread's live-log message: a header plus the most recent activity lines."""
+        header = f"Live log for sub-agent **{a.name}**"
+        fence = "`" * 3
+        lines = []
+        for text, count in a.log_entries:
+            text = text.replace(fence, "'" * 3)[:LOG_LINE_LIMIT]
+            lines.append(f"{text} ×{count}" if count > 1 else text)
+        budget = CHAR_LIMIT - len(header) - 10     # fence + newlines
+        kept: list[str] = []
+        for line in reversed(lines):
+            budget -= len(line) + 1
+            if budget < 0:
+                break
+            kept.append(line)
+        if not kept:
+            return header
+        return f"{header}\n{fence}\n" + "\n".join(reversed(kept)) + f"\n{fence}"
 
     async def _close_thread(self, a: AgentState, result: str) -> None:
         """Post the agent's result in its thread and archive it."""
         if a.thread is None:
             return
-        buffered = "\n".join(a.log_buffer)
-        a.log_buffer.clear()
-        await self._thread_send(a, (buffered + "\n\n" if buffered else "") + (result or "(no result)"))
+        await self._flush_log(a, force=True)
+        await self._thread_send(a, result or "(no result)")
         try:
             await discord_retry(a.thread.edit(archived=True))
         except Exception as exc:
             log.warning("Sub-agent thread archive failed: %s", exc)
 
-    async def _flush_log(self, a: AgentState) -> None:
-        """Post an agent's buffered tool lines to its thread as one message."""
-        if a.thread is None or not a.log_buffer:
+    async def _flush_log(self, a: AgentState, force: bool = False) -> None:
+        """Edit the agent's single live-log message in its thread with recent activity."""
+        if a.thread is None or a.log_message is None or not a.log_dirty:
             return
         now = self._clock()
-        if now - a.last_log_flush < LOG_FLUSH_SECS:
+        if not force and now - a.last_log_flush < LOG_FLUSH_SECS:
             return
-        text = "\n".join(a.log_buffer)
-        a.log_buffer.clear()
+        a.log_dirty = False
         a.last_log_flush = now
-        await self._thread_send(a, text)
+        try:
+            await discord_retry(a.log_message.edit(content=self._log_text(a)))
+        except Exception as exc:
+            log.warning("Sub-agent log edit failed: %s", exc)

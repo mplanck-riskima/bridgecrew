@@ -77,3 +77,8 @@ def test_main_text_and_result_unchanged():
     events = _parse_all()
     assert len(_of(events, "result")) == 2
     assert _of(events, "text")
+
+
+def test_task_progress_carries_human_description():
+    progress = _of(_parse_all(), "agent_progress")
+    assert any(p.content == "Running sleep 5" for p in progress)
