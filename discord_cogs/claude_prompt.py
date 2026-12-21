@@ -545,6 +545,12 @@ class ClaudePromptCog(commands.Cog):
         # Strip the bot mention from the prompt
         prompt = self._strip_mention(message.content)
         voice_att = message.attachments[0] if message.flags.voice and message.attachments else None
+        if voice_att is not None:
+            # Immediate acknowledgement: transcription happens later, when the prompt is processed
+            try:
+                await message.add_reaction("\U0001f399\ufe0f")  # studio microphone = transcribing
+            except discord.HTTPException:
+                log.warning("Could not add voice ack reaction", exc_info=True)
 
         # A bare mention with a .txt attached (Discord's long-paste file) means the file is the prompt
         if not prompt and not voice_att and any(a.filename.lower().endswith(".txt") for a in message.attachments):
@@ -2148,6 +2154,10 @@ class ClaudePromptCog(commands.Cog):
                 )
                 return
             await message.channel.send(f'🎙️ *Transcribed:* "{transcript}"')
+            try:
+                await message.remove_reaction("\U0001f399\ufe0f", self.bot.user)
+            except discord.HTTPException:
+                pass
             if prompt:
                 prompt = f"{prompt}\n\n[Voice message]: {transcript}"
             else:

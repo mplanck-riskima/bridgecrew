@@ -1,6 +1,6 @@
 {
   "name": "notice-endpoint",
-  "status": "active",
+  "status": "suspended",
   "session_id": "c9ad96e4-13d1-42ba-ae38-4533888e7270",
   "description": "",
   "sessions": [
@@ -28,7 +28,7 @@
       "session_id": "c9ad96e4-13d1-42ba-ae38-4533888e7270",
       "session_start": "2026-12-17T19:28:27.098276+00:00",
       "source": "rest",
-      "status": "active"
+      "status": "suspended"
     }
   ],
   "milestones": [
@@ -43,5 +43,6 @@
   "total_cost_usd": 1.4109557000000001,
   "total_input_tokens": 793538,
   "total_output_tokens": 73779,
-  "prompt_count": 10
+  "prompt_count": 10,
+  "suspended_at": "2026-12-21T15:25:16.410503+00:00"
 }
