@@ -512,17 +512,29 @@ class AgentCog(commands.Cog):
             await interaction.response.defer(ephemeral=True, thinking=True)
         except discord.HTTPException as e:
             log.warning("Failed to defer /close-agent: %s", e)
+        prompt_cog = self.bot.cogs.get("ClaudePromptCog")
+        if prompt_cog is None:  # no queue available: close right away
+            try:
+                result = await self.close_agent(agent)
+            except Exception as e:
+                log.exception("/close-agent %s failed", agent.name)
+                await self._reply(interaction, f"Failed to close agent `{agent.name}`: {e}")
+                return
+            await self._reply(interaction, f"Agent `{agent.name}` kept open: its worktree has uncommitted "
+                                           f"changes (see the note in this thread)."
+                              if result == "kept-dirty" else f"Agent `{agent.name}` closed.")
+            return
+        # Queued like any other op: runs after the work ahead of it, discards what is behind it.
+        # The outcome (closed / kept-dirty) is posted in the thread by close_agent itself.
         try:
-            result = await self.close_agent(agent)
+            queued = await prompt_cog.enqueue_close_agent(channel, agent)
         except Exception as e:
-            log.exception("/close-agent %s failed", agent.name)
+            log.exception("/close-agent %s failed to queue", agent.name)
             await self._reply(interaction, f"Failed to close agent `{agent.name}`: {e}")
             return
-        if result == "kept-dirty":
-            await self._reply(interaction, f"Agent `{agent.name}` kept open: its worktree has uncommitted "
-                                           f"changes (see the note in this thread).")
-        else:
-            await self._reply(interaction, f"Agent `{agent.name}` closed.")
+        await self._reply(interaction, (f"Closing agent `{agent.name}` is queued behind the current work; "
+                                        f"prompts queued after it will be discarded.")
+                          if queued else f"Closing agent `{agent.name}`…")
 
     @app_commands.command(name="kill-agents", description="Close and archive every active agent of this project")
     @captains_only()

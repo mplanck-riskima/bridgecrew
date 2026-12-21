@@ -60,6 +60,7 @@ class FakePromptCog:
         self._workers = {}
         self._current_items = {}
         self._system_run_labels = {}
+        self.enqueue_close_agent = AsyncMock(return_value=False)
 
 
 def _sent(mock) -> str:
@@ -231,12 +232,60 @@ async def test_close_does_not_cancel_its_own_calling_worker(env):
 
 # ── /close-agent command ─────────────────────────────────────────────────────
 
-async def test_close_agent_command_in_agent_thread(env):
-    _register(env)
+async def test_close_agent_command_enqueues_instead_of_closing_directly(env):
+    agent = _register(env)
     inter = _interaction(env.thread)
     await env.cog.close_agent_cmd.callback(env.cog, inter)
+    env.prompt_cog.enqueue_close_agent.assert_awaited_once_with(env.thread, agent)
+    assert env.pm.get_agent_by_thread(AGENT_THREAD) is not None  # the queue closes it, not the command
+    assert "closing" in _replies(inter).lower()
+
+
+async def test_close_agent_command_reports_when_queued_behind_work(env):
+    _register(env)
+    env.prompt_cog.enqueue_close_agent.return_value = True
+    inter = _interaction(env.thread)
+    await env.cog.close_agent_cmd.callback(env.cog, inter)
+    assert "queued" in _replies(inter).lower()
+    assert "discarded" in _replies(inter).lower()
+
+
+async def test_queued_close_runs_after_current_work_and_discards_later_prompts(env):
+    """Real ClaudePromptCog: close waits its turn, prompts behind it are dropped."""
+    import discord_cogs.claude_prompt as cp
+    agent = _register(env)
+    real = cp.ClaudePromptCog(env.bot)
+    env.bot.cogs["ClaudePromptCog"] = real
+    env.bot.notify_worker_done = AsyncMock()
+    order = []
+    gate = asyncio.Event()
+
+    async def fake_process(item):
+        order.append(item.prompt)
+        await gate.wait()
+
+    real._process_prompt = fake_process
+    ahead = SimpleNamespace(prompt="ahead", cancelled=False, queue_message=None)
+    behind = SimpleNamespace(prompt="behind", cancelled=False, queue_message=None)
+    real._queues[AGENT_THREAD] = asyncio.Queue()
+    await real._queues[AGENT_THREAD].put(ahead)
+    real._workers[AGENT_THREAD] = asyncio.create_task(real._worker(AGENT_THREAD))
+    await asyncio.sleep(0)  # worker picks up "ahead" and blocks on the gate
+    assert order == ["ahead"]
+
+    assert await real.enqueue_close_agent(env.thread, agent) is True  # had to wait
+    await real._queues[AGENT_THREAD].put(behind)
+    assert env.pm.get_agent_by_thread(AGENT_THREAD) is not None  # not closed yet
+
+    gate.set()
+    await asyncio.wait_for(real._workers.get(AGENT_THREAD) or asyncio.sleep(0), 5)
+    for _ in range(50):
+        if env.pm.get_agent_by_thread(AGENT_THREAD) is None:
+            break
+        await asyncio.sleep(0.05)
     assert env.pm.get_agent_by_thread(AGENT_THREAD) is None
-    assert "closed" in _replies(inter).lower()
+    assert order == ["ahead"]  # "behind" never ran
+    assert behind.cancelled is True
 
 
 @pytest.mark.parametrize("where", ["project", "text"])

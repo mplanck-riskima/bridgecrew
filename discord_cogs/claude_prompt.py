@@ -231,7 +231,7 @@ class QueuedPrompt:
 @dataclass
 class QueuedFeatureOp:
     """A queued feature lifecycle operation (start/resume/complete)."""
-    op_type: str   # "start_init" | "complete" | "reset_context" | "reset_main_context"
+    op_type: str   # "start_init" | "complete" | "reset_context" | "reset_main_context" | "close_agent"
     channel: object  # discord.Thread or discord.TextChannel
     project_dir: Path
     feature_name: str
@@ -1449,6 +1449,24 @@ class ClaudePromptCog(commands.Cog):
                                            agent=op.agent)
         elif op.op_type == "reset_main_context":
             await self._reset_main_context_impl(op.channel)
+        elif op.op_type == "close_agent":
+            # close_agent drops everything queued behind this op (and never cancels this
+            # worker task, which is the one running it).
+            agent_cog = self.bot.cogs.get("AgentCog")
+            if agent_cog is None or op.agent is None:
+                await op.channel.send("❌ Cannot close: agent support is not loaded.")
+                return
+            await agent_cog.close_agent(op.agent)
+
+    async def enqueue_close_agent(self, channel, agent: Agent) -> bool:
+        """Queue (or immediately run) closing an agent. Returns True if it had to wait.
+
+        Runs after the work queued ahead of it; prompts queued behind it are discarded.
+        """
+        op = QueuedFeatureOp(op_type="close_agent", channel=channel,
+                             project_dir=self.bot.project_manager.workspace / agent.project,
+                             feature_name="", agent=agent)
+        return await self._enqueue_feature_op(op)
 
     async def _enqueue_feature_op(self, op: QueuedFeatureOp) -> bool:
         """Enqueue a feature op, sending a queue notification if work is active. Returns True if queued.
@@ -1472,6 +1490,8 @@ class ClaudePromptCog(commands.Cog):
                 op_desc = f"{action_word} feature **`{op.feature_name}`**"
             elif op.op_type == "reset_main_context":
                 op_desc = "Resetting context"
+            elif op.op_type == "close_agent":
+                op_desc = f"Closing agent **`{op.agent.name}`** (prompts queued after this are discarded)"
             elif op.op_type == "reset_context":
                 op_desc = f"Resetting context for **`{op.feature_name}`**" if op.feature_name else "Resetting context"
             else:
