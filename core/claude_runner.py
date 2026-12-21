@@ -407,6 +407,7 @@ class ClaudeRunner:
         if subtype == "task_progress":
             return [StreamEvent(
                 type="agent_progress", agent_id=tool_use_id,
+                content=data.get("description") or "",
                 tool_name=data.get("last_tool_name"),
                 tool_count=usage.get("tool_uses"), duration_ms=usage.get("duration_ms"),
             )]
