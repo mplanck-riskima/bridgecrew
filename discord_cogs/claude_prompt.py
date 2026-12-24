@@ -215,6 +215,10 @@ class FeatureGateView(discord.ui.View):
         self.select.event.set()
 
 
+# Feature used when a project thread has no active feature and no dashboard default
+FALLBACK_FEATURE_NAME = "Bugs & Fixes"
+
+
 @dataclass
 class QueuedPrompt:
     message: discord.Message
@@ -2003,6 +2007,15 @@ class ClaudePromptCog(commands.Cog):
                 from core.bridgecrew_client import get_project_default_feature as _get_default_feat
                 _default_feat_name = await asyncio.get_event_loop().run_in_executor(
                     None, lambda: _get_default_feat(_bc_project_id_for_gate)
+                )
+
+            # No dashboard default: fall back to the catch-all feature instead of asking.
+            # (Agent threads keep the picker: they must not silently share a feature.)
+            if not _default_feat_name and agent_id is None:
+                _default_feat_name = FALLBACK_FEATURE_NAME
+                await message.channel.send(
+                    f"*No active feature — using **`{FALLBACK_FEATURE_NAME}`**. "
+                    f"Use `/start-feature` or `/resume-feature` to switch.*"
                 )
 
             # Agent threads may not take a feature another live session holds

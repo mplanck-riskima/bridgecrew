@@ -296,6 +296,29 @@ async def test_feature_gate_in_agent_thread_refuses_held_feature(env, monkeypatc
     assert "pending_feature_op" not in agent_state
 
 
+async def test_project_thread_without_feature_falls_back_to_bugs_and_fixes(env, monkeypatch):
+    """No active feature and no dashboard default: use "Bugs & Fixes" instead of the picker."""
+    update_project_state(env.project_dir, lambda s: (s.pop("active_feature_name", None),
+                                                     s.pop("default_session_id", None)))
+
+    class _Gate:
+        def __init__(self, *a, **kw):
+            raise AssertionError("feature picker must not be shown")
+    monkeypatch.setattr(cp, "FeatureGateView", _Gate)
+
+    channel = _thread(env.project.thread_id)
+    msg = MagicMock()
+    msg.channel = channel
+    msg.guild = None
+    msg.id = 2
+    item = cp.QueuedPrompt(message=msg, prompt="hi", project=env.project)
+    await env.prompt_cog._process_prompt(item)
+
+    assert "Bugs & Fixes" in _sent_text(channel.send)
+    assert load_project_state(env.project_dir)["active_feature_name"] == cp.FALLBACK_FEATURE_NAME
+    assert len(env.bot.claude_runner.calls) == 1
+
+
 # ── Completing in an agent thread closes the agent ───────────────────────────
 
 async def test_complete_feature_in_agent_thread_triggers_close_agent(env):
