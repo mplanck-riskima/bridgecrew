@@ -14,8 +14,8 @@
   "milestones": [],
   "started_at": "2026-12-21T15:25:16.411679+00:00",
   "completed_at": null,
-  "total_cost_usd": 1.4204856999999997,
-  "total_input_tokens": 495095,
-  "total_output_tokens": 45952,
-  "prompt_count": 7
+  "total_cost_usd": 1.4551796999999997,
+  "total_input_tokens": 591229,
+  "total_output_tokens": 60296,
+  "prompt_count": 8
 }

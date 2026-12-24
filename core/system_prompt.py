@@ -94,6 +94,24 @@ _SAFETY_RULES = (
     "do it and suggest a safe alternative."
 )
 
+_LONG_RUNNING = (
+    "## Long-running processes\n\n"
+    "Never start a long-lived process (a local web server, dev server, file watcher, tunnel, "
+    "database, or anything that does not exit on its own) as a foreground or tracked child of "
+    "this session — including Bash/PowerShell `run_in_background`. It keeps this CLI session "
+    "attached, blocks the run from finishing, and is killed when the session ends.\n"
+    "Instead, launch it fully detached so it outlives the session, and return immediately:\n"
+    "- Windows: `Start-Process -WindowStyle Hidden -FilePath <exe> -ArgumentList ... "
+    "-RedirectStandardOutput <log> -RedirectStandardError <err>` (or Python `subprocess.Popen` with "
+    "`creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, `close_fds=True`, stdin/stdout/stderr "
+    "redirected to files or DEVNULL).\n"
+    "- Linux/macOS: `setsid nohup <cmd> > <log> 2>&1 < /dev/null &` (or `Popen(start_new_session=True)`).\n"
+    "After launching: confirm it is up with one quick, bounded check (e.g. a single request to its "
+    "port with a short timeout), then report the URL/port, PID, and log file path, and how to stop it. "
+    "Keep the log inside the project directory. Do not wait on it, tail it, or poll it afterwards. "
+    "Short-lived commands that finish on their own (builds, tests, installs) run normally."
+)
+
 _ORDERS = (
     "## Scheduled Orders\n\n"
     "Orders are cron-scheduled prompts dispatched automatically to Claude via Discord. "
@@ -135,7 +153,7 @@ _DISCORD_FORMATTING = (
     "consider summarizing or offering to send the full data as a file."
 )
 
-STATIC_SYSTEM_PROMPT = "\n\n".join([_FILE_SENDING, _ASK_USER, _SAFETY_RULES, _DISCORD_FORMATTING, _ORDERS])
+STATIC_SYSTEM_PROMPT = "\n\n".join([_FILE_SENDING, _ASK_USER, _SAFETY_RULES, _LONG_RUNNING, _DISCORD_FORMATTING, _ORDERS])
 
 # Replaces _ASK_USER when running as a scheduled order
 SCHEDULED_ORDER_INSTRUCTIONS = (
@@ -152,7 +170,7 @@ SCHEDULED_ORDER_INSTRUCTIONS = (
 )
 
 STATIC_SYSTEM_PROMPT_SCHEDULED = "\n\n".join([
-    _FILE_SENDING, SCHEDULED_ORDER_INSTRUCTIONS, _SAFETY_RULES, _DISCORD_FORMATTING, _ORDERS
+    _FILE_SENDING, SCHEDULED_ORDER_INSTRUCTIONS, _SAFETY_RULES, _LONG_RUNNING, _DISCORD_FORMATTING, _ORDERS
 ])
 
 # ---------------------------------------------------------------------------
