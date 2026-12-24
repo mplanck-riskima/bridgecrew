@@ -523,6 +523,23 @@ class ClaudePromptCog(commands.Cog):
 
         return "\n".join(lines)
 
+    async def _fetch_replied_message(self, message: discord.Message) -> discord.Message | None:
+        """Return the message that `message` replies to, or None if it isn't a reply
+        or the original is deleted/unreachable."""
+        ref = getattr(message, "reference", None)
+        if not isinstance(ref, discord.MessageReference):
+            return None
+        resolved = ref.resolved
+        if isinstance(resolved, discord.Message):
+            return resolved
+        if ref.message_id is None:
+            return None
+        try:
+            return await message.channel.fetch_message(ref.message_id)
+        except discord.HTTPException:
+            log.warning("Could not fetch replied-to message %s", ref.message_id, exc_info=True)
+            return None
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         # Ignore own messages unless it's a scheduled order dispatched by the dashboard
@@ -548,7 +565,22 @@ class ClaudePromptCog(commands.Cog):
 
         # Strip the bot mention from the prompt
         prompt = self._strip_mention(message.content)
+        all_atts = list(message.attachments)
         voice_att = message.attachments[0] if message.flags.voice and message.attachments else None
+
+        # If this is a reply, pull in the message being replied to
+        replied = await self._fetch_replied_message(message)
+        if replied is not None:
+            reply_text = self._strip_mention(replied.content or "")
+            if reply_text:
+                if prompt:
+                    prompt = f"[Replying to {replied.author.display_name}'s message]:\n{reply_text}\n\n{prompt}"
+                else:
+                    prompt = reply_text
+            all_atts.extend(replied.attachments)
+            if voice_att is None and replied.flags.voice and replied.attachments:
+                voice_att = replied.attachments[0]
+
         if voice_att is not None:
             # Immediate acknowledgement: transcription happens later, when the prompt is processed
             try:
@@ -557,7 +589,7 @@ class ClaudePromptCog(commands.Cog):
                 log.warning("Could not add voice ack reaction", exc_info=True)
 
         # A bare mention with a .txt attached (Discord's long-paste file) means the file is the prompt
-        if not prompt and not voice_att and any(a.filename.lower().endswith(".txt") for a in message.attachments):
+        if not prompt and not voice_att and any(a.filename.lower().endswith(".txt") for a in all_atts):
             prompt = "Read the attached text file and treat its contents as my prompt."
 
         if not prompt and not voice_att:
@@ -571,7 +603,7 @@ class ClaudePromptCog(commands.Cog):
                 return
 
             channel_id = message.channel.id
-            regular_atts = [a for a in message.attachments if a is not voice_att]
+            regular_atts = [a for a in all_atts if a is not voice_att]
             queued = QueuedPrompt(message=message, prompt=prompt, project=None, attachments=regular_atts, voice_attachment=voice_att)
 
             if channel_id not in self._queues:
@@ -605,7 +637,7 @@ class ClaudePromptCog(commands.Cog):
         agent = self.bot.project_manager.get_agent_by_thread(message.channel.id)
 
         thread_id = message.channel.id
-        regular_atts = [a for a in message.attachments if a is not voice_att]
+        regular_atts = [a for a in all_atts if a is not voice_att]
         queued = QueuedPrompt(message=message, prompt=prompt, project=project, attachments=regular_atts, voice_attachment=voice_att, agent=agent)
 
         # Get or create queue for this thread
