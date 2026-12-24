@@ -1,0 +1,21 @@
+{
+  "name": "reply-to-prompt",
+  "status": "active",
+  "session_id": "52d6dd2c-b50f-47d5-b90c-3fc504e54f23",
+  "description": "",
+  "sessions": [
+    {
+      "session_id": "52d6dd2c-b50f-47d5-b90c-3fc504e54f23",
+      "session_start": "2026-12-24T10:00:17.084035+00:00",
+      "source": "rest",
+      "status": "active"
+    }
+  ],
+  "milestones": [],
+  "started_at": "2026-12-24T10:00:17.084035+00:00",
+  "completed_at": null,
+  "total_cost_usd": 0.3802690999999999,
+  "total_input_tokens": 139777,
+  "total_output_tokens": 8871,
+  "prompt_count": 2
+}
