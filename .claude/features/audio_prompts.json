@@ -1,6 +1,6 @@
 {
   "name": "audio-prompts",
-  "status": "active",
+  "status": "completed",
   "session_id": "ec592fde-ba12-4564-964a-2b25d298fdd0",
   "description": "",
   "sessions": [
@@ -8,14 +8,14 @@
       "session_id": "ec592fde-ba12-4564-964a-2b25d298fdd0",
       "session_start": "2026-12-21T15:25:16.411679+00:00",
       "source": "rest",
-      "status": "active"
+      "status": "completed"
     }
   ],
   "milestones": [],
   "started_at": "2026-12-21T15:25:16.411679+00:00",
-  "completed_at": null,
-  "total_cost_usd": 1.4551796999999997,
-  "total_input_tokens": 591229,
-  "total_output_tokens": 60296,
-  "prompt_count": 8
+  "completed_at": "2026-12-24T09:59:42.325067+00:00",
+  "total_cost_usd": 1.9175482,
+  "total_input_tokens": 801746,
+  "total_output_tokens": 95260,
+  "prompt_count": 10
 }
