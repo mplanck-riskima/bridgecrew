@@ -297,12 +297,42 @@ class QueueListView(discord.ui.View):
         self.items = items
         self.cog = cog
         self.channel_id = channel_id
-        # With 2 buttons per item, Discord's 25-component cap means max 12 items
-        limit = 12 if cog is not None else 25
-        for i, item in enumerate(items[:limit]):
+        self._build_buttons()
+
+    def _build_buttons(self) -> None:
+        """(Re)create the per-item buttons from self.items."""
+        self.clear_items()
+        # With 3 buttons per item, Discord's 25-component cap means max 8 items
+        limit = 8 if self.cog is not None else 25
+        for i, item in enumerate(self.items[:limit]):
+            if item.cancelled:
+                continue
             self.add_item(self._make_remove_button(i, item))
-            if cog is not None and not isinstance(item, QueuedFeatureOp):
-                self.add_item(self._make_preempt_button(i, item))
+            if self.cog is not None:
+                if i > 0:
+                    self.add_item(self._make_move_earlier_button(i, item))
+                if not isinstance(item, QueuedFeatureOp):
+                    self.add_item(self._make_preempt_button(i, item))
+
+    def _make_move_earlier_button(self, index: int, item: QueuedPrompt):
+        button = discord.ui.Button(
+            label=f"Earlier #{index + 1}",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"earlier_{id(item)}",
+        )
+
+        async def callback(interaction: discord.Interaction, _item=item):
+            if self.cog.move_earlier(self.channel_id, _item):
+                # Mirror the swap in the view's snapshot (skip cancelled items)
+                idx = self.items.index(_item)
+                prev = next((j for j in range(idx - 1, -1, -1) if not self.items[j].cancelled), None)
+                if prev is not None:
+                    self.items.insert(prev, self.items.pop(idx))
+            self._build_buttons()
+            await interaction.response.edit_message(content=self._render(), view=self)
+
+        button.callback = callback
+        return button
 
     def _make_remove_button(self, index: int, item: QueuedPrompt):
         button = discord.ui.Button(
@@ -574,7 +604,9 @@ class ClaudePromptCog(commands.Cog):
             reply_text = self._strip_mention(replied.content or "")
             if reply_text:
                 if prompt:
-                    prompt = f"[Replying to {replied.author.display_name}'s message]:\n{reply_text}\n\n{prompt}"
+                    words = reply_text.split()
+                    snippet = " ".join(words[:8]) + ("..." if len(words) > 8 else "")
+                    prompt = f"[REPLYING] \"{snippet}\"\n\n{prompt}"
                 else:
                     prompt = reply_text
             all_atts.extend(replied.attachments)
@@ -723,11 +755,31 @@ class ClaudePromptCog(commands.Cog):
             except Exception:
                 return None
 
+    def move_earlier(self, channel_id: int, item: QueuedPrompt) -> bool:
+        """Move `item` one slot earlier in the queue, past the previous non-cancelled item.
+
+        Returns True if the queue was reordered.
+        """
+        queue = self._queues.get(channel_id)
+        if not queue:
+            return False
+        dq = queue._queue
+        try:
+            idx = list(dq).index(item)
+        except ValueError:
+            return False  # already dequeued by the worker
+        prev = next((j for j in range(idx - 1, -1, -1) if not dq[j].cancelled), None)
+        if prev is None:
+            return False
+        dq.remove(item)
+        dq.insert(prev, item)
+        return True
+
     async def _handle_preempt(self, channel_id: int, item: QueuedPrompt) -> None:
         """Pre-empt the currently running task with `item`.
 
         Moves `item` to the front of the queue and inserts a
-        'continue the work...' entry for the interrupted task at position 1.
+        '[CONTINUE] ...' entry for the interrupted task at position 1.
         Then cancels the running subprocess so the worker picks up `item` next.
         """
         queue = self._queues.get(channel_id)
@@ -749,7 +801,7 @@ class ClaudePromptCog(commands.Cog):
         if current is not None and not isinstance(current, QueuedFeatureOp):
             continue_item = QueuedPrompt(
                 message=current.message,
-                prompt=f"continue the work relayed to prompt: {current.prompt}",
+                prompt=f"[CONTINUE] {current.prompt}",
                 project=current.project,
                 was_queued=True,
                 agent=current.agent,
@@ -1865,7 +1917,7 @@ class ClaudePromptCog(commands.Cog):
         await interaction.response.send_message(f"Cleared **{count}** queued prompt(s).")
 
     @captains_only()
-    @app_commands.command(name="list-queue", description="Show all queued prompts with remove buttons")
+    @app_commands.command(name="list-queue", description="Show all queued prompts with remove, move-earlier and pre-empt buttons")
     async def list_queue(self, interaction: discord.Interaction) -> None:
         thread_id = interaction.channel_id
         queue = self._queues.get(thread_id)

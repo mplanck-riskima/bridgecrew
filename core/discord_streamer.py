@@ -72,15 +72,25 @@ class StopView(discord.ui.View):
     def __init__(self, on_cancel: Callable[[], bool]) -> None:
         super().__init__(timeout=None)
         self._on_cancel = on_cancel
+        self.stopping = False
 
     @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger, emoji="⏹")
     async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if self._on_cancel():
+            self.stopping = True
             button.label = "Stopping..."
             button.disabled = True
             await interaction.response.edit_message(view=self)
         else:
             await interaction.response.send_message("Nothing is running.", ephemeral=True)
+
+    def mark_stopped(self) -> "StopView":
+        """Resolve the button to a disabled 'Stopped' state once the process has ended."""
+        button = self.stop_button
+        button.label = "Stopped"
+        button.disabled = True
+        button.style = discord.ButtonStyle.secondary
+        return self
 
 
 class DiscordStreamer:
@@ -148,10 +158,10 @@ class DiscordStreamer:
         async with self._lock:
             if self._buffer:
                 await self._flush(force=True)
-            # Final edit — remove the stop button
+            # Final edit — remove the stop button (or show "Stopped" if it was clicked)
             if self.current_message and self.current_text:
                 try:
-                    await self.current_message.edit(content=self._current_header() + self.current_text, view=None)
+                    await self.current_message.edit(content=self._current_header() + self.current_text, view=self._final_view())
                 except discord.HTTPException:
                     pass
         self._cleanup_view()
@@ -167,7 +177,7 @@ class DiscordStreamer:
                 header = self._current_header()
                 await self.current_message.edit(
                     content=(header + self.current_text + suffix) if self.current_text else (header + "*Cancelled.*"),
-                    view=None,
+                    view=self._final_view(),
                 )
             except discord.HTTPException:
                 await self.channel.send("*Cancelled.*")
@@ -190,11 +200,17 @@ class DiscordStreamer:
             # Streamed text exists — remove the stop button from it, then send error separately
             if self.current_message:
                 try:
-                    await self.current_message.edit(content=self.current_text, view=None)
+                    await self.current_message.edit(content=self.current_text, view=self._final_view())
                 except discord.HTTPException:
                     pass
             await self.channel.send(content)
         self._cleanup_view()
+
+    def _final_view(self) -> "StopView | None":
+        """View for the last edit of the live message: 'Stopped' if the user clicked Stop, else none."""
+        if self._stop_view and self._stop_view.stopping:
+            return self._stop_view.mark_stopped()
+        return None
 
     def _cleanup_view(self) -> None:
         if self._stop_view:
