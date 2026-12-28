@@ -1,10 +1,10 @@
 {
   "started_at": "2026-04-03T04:06:12.956932+00:00",
   "status": "active",
-  "total_input_tokens": 6024679,
-  "total_output_tokens": 649709,
-  "total_cost_usd": 48.30345165000001,
-  "prompt_count": 70,
+  "total_input_tokens": 6317600,
+  "total_output_tokens": 697061,
+  "total_cost_usd": 48.89958235,
+  "prompt_count": 73,
   "session_id": "88a026b2-4840-44d2-84c5-82678b4cfc2e",
   "sessions": [
     {

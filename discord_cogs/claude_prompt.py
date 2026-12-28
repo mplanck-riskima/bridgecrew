@@ -123,19 +123,25 @@ class FeatureGateSelect(discord.ui.Select):
             description=f"{bugs_desc} — catch-all for misc work",
         ))
         # Existing features (skip Bugs & Fixes since it's already listed)
-        for f in features[:23]:
+        for f in features[:22]:
             if f.name == BUGS_AND_FIXES:
                 continue
             desc = f"{f.status}"
             if f.subdir:
                 desc += f" · {f.subdir}/"
             options.append(discord.SelectOption(label=f.name, value=f.name, description=desc))
+        # Fuzzy search across all features (the dropdown can't autocomplete, so use a modal)
+        options.append(discord.SelectOption(
+            label="Search features...", value="__search__",
+            description="Type part of a name to fuzzy-find a feature",
+        ))
         # Option to create a new feature
         options.append(discord.SelectOption(
             label="Create new feature...", value="__new__",
             description="Type a name for a new feature",
         ))
         super().__init__(placeholder="Select a feature before continuing...", options=options)
+        self.features = features
         self.project_dir = project_dir
         self.agent_id = agent_id
         self.bot = bot
@@ -151,6 +157,13 @@ class FeatureGateSelect(discord.ui.Select):
             await interaction.response.send_modal(modal)
             return
 
+        if choice == "__search__":
+            await interaction.response.send_modal(FeatureSearchModal(self))
+            return
+
+        await self.apply_choice(interaction, choice)
+
+    async def apply_choice(self, interaction: discord.Interaction, choice: str):
         # Resume or create Bugs & Fixes / existing feature
         from core.state import update_project_state as _ups
         _existing_names = set()
@@ -178,6 +191,54 @@ class FeatureGateSelect(discord.ui.Select):
             view=None,
         )
         self.event.set()
+
+
+class FeatureSearchResultsSelect(discord.ui.Select):
+    """Fuzzy-search results; picking one behaves like picking it in the gate dropdown."""
+
+    def __init__(self, gate_select: "FeatureGateSelect", matches: list):
+        options = []
+        for f in matches:
+            desc = f"{f.status}"
+            if f.subdir:
+                desc += f" · {f.subdir}/"
+            options.append(discord.SelectOption(label=f.name[:100], value=f.name, description=desc[:100]))
+        super().__init__(placeholder="Select a matching feature...", options=options)
+        self.gate_select = gate_select
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.gate_select.apply_choice(interaction, self.values[0])
+
+
+class FeatureSearchModal(discord.ui.Modal, title="Search Features"):
+    query_input = discord.ui.TextInput(label="Feature name (partial is fine)", placeholder="e.g. queue", max_length=80)
+
+    def __init__(self, gate_select: "FeatureGateSelect"):
+        super().__init__()
+        self.gate_select = gate_select
+
+    async def on_submit(self, interaction: discord.Interaction):
+        from discord_cogs.features import _fuzzy_score
+        query = self.query_input.value.strip()
+        order = {"active": 0, "suspended": 1, "completed": 2}
+        scored = [(f, _fuzzy_score(query, f.name)) for f in self.gate_select.features]
+        scored = [(f, sc) for f, sc in scored if not query or sc >= 0.3]
+        scored.sort(key=lambda t: (-t[1], order.get(t[0].status, 3)))
+        matches = [f for f, _ in scored[:25]]
+        if not matches:
+            await interaction.response.send_message(
+                f"No features match `{query}`. Pick **Search features...** to try again.", ephemeral=True,
+            )
+            return
+        view = self.gate_select.view
+        if view is not None:
+            view.clear_items()
+            view.add_item(FeatureSearchResultsSelect(self.gate_select, matches))
+            await interaction.response.edit_message(
+                content=f"Features matching `{query}` — select one:", view=view,
+            )
+        else:
+            await interaction.response.send_message("Search expired.", ephemeral=True)
 
 
 class NewFeatureModal(discord.ui.Modal, title="New Feature"):
@@ -604,9 +665,8 @@ class ClaudePromptCog(commands.Cog):
             reply_text = self._strip_mention(replied.content or "")
             if reply_text:
                 if prompt:
-                    words = reply_text.split()
-                    snippet = " ".join(words[:8]) + ("..." if len(words) > 8 else "")
-                    prompt = f"[REPLYING] \"{snippet}\"\n\n{prompt}"
+                    # Feed the replied-to message in full so no context is lost
+                    prompt = f"[REPLYING]\n{reply_text}\n\n{prompt}"
                 else:
                     prompt = reply_text
             all_atts.extend(replied.attachments)

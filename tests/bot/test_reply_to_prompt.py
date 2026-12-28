@@ -62,20 +62,19 @@ async def test_reply_with_text_quotes_original(monkeypatch):
     await cog.on_message(msg)
 
     prompt = cog._queues[5].get_nowait().prompt
-    assert prompt == '[REPLYING] "deploy the thing"\n\nplease do this'
+    assert prompt == "[REPLYING]\ndeploy the thing\n\nplease do this"
 
 
 @pytest.mark.asyncio
-async def test_reply_snippet_is_truncated_to_a_few_words(monkeypatch):
+async def test_reply_includes_the_entire_replied_message(monkeypatch):
     monkeypatch.setattr(cp, "has_captain_role", lambda _a: True)
-    cog, msg = _cog_and_message(
-        "<@1> please do this", _replied("one two three four five six seven eight nine ten")
-    )
+    long_text = " ".join(f"word{i}" for i in range(200))
+    cog, msg = _cog_and_message("<@1> please do this", _replied(long_text))
 
     await cog.on_message(msg)
 
     prompt = cog._queues[5].get_nowait().prompt
-    assert prompt == '[REPLYING] "one two three four five six seven eight..."\n\nplease do this'
+    assert prompt == f"[REPLYING]\n{long_text}\n\nplease do this"
 
 
 @pytest.mark.asyncio
